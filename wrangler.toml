@@ -5,11 +5,11 @@ compatibility_date = "2025-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "my-d1"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "31c61cc7-8230-4172-a92f-22e7e8a78412"
 
 [[kv_namespaces]]
 binding = "KV"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "172b26fb59e14461821058535887033a"
 
 [[r2_buckets]]
 binding = "R2"
