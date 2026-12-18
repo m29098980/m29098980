@@ -288,15 +288,19 @@ async function seedAll(env, b64) {
   // 生产：内嵌密文（SEED_KEY 派生的 AES-GCM 密钥解密），公开仓库里只有密文
   // 备用：POST body 传 gzip+base64（本地回归用）
   const data = b64 ? await gunzipB64(b64) : await decryptSeed(env, SEED_ENC);
-  let written = 0;
+  // D1 batch 批量提交：避免逐条 await 导致请求超时（幂等 INSERT OR IGNORE）
+  const stmts = [];
   for (const col of COLLECTIONS) {
     const docs = data[col] || [];
     for (const d of docs) {
-      await docPut(env, col, docId(d), d, APPEND_ONLY.has(col));
-      written++;
+      stmts.push(env.DB.prepare("INSERT OR IGNORE INTO docs(collection,id,data) VALUES(?,?,?)")
+        .bind(col, String(docId(d)), JSON.stringify(d)));
     }
   }
-  return written;
+  for (let i = 0; i < stmts.length; i += 100) {
+    await env.DB.batch(stmts.slice(i, i + 100));
+  }
+  return stmts.length;
 }
 
 // ---------------- 路由 ----------------
