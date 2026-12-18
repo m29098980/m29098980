@@ -2,15 +2,18 @@ name = "m29098980"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
+# ===== D1 数据库 =====
 [[d1_databases]]
 binding = "DB"
 database_name = "my-d1"
 database_id = "31c61cc7-8230-4172-a92f-22e7e8a78412"
 
+# ===== KV 命名空间 =====
 [[kv_namespaces]]
 binding = "KV"
 id = "172b26fb59e14461821058535887033a"
 
-[[r2_buckets]]
-binding = "R2"
-bucket_name = "my-r2-bucket"
+# ===== R2存储桶（账号R2未激活，暂不绑定；激活后取消注释即可）=====
+# [[r2_buckets]]
+# binding = "R2"
+# bucket_name = "my-r2-bucket"
