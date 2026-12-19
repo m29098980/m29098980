@@ -12,6 +12,8 @@
  * 行情快照：KV（替代本机内存 latest_quotes）。
  */
 import bcrypt from "bcryptjs";
+// bcryptjs 生成盐需要随机源：部分运行时它探测不到 globalThis.crypto，显式注入 WebCrypto 随机数
+try { if (bcrypt && typeof bcrypt.setRandomFallback === "function") bcrypt.setRandomFallback((n) => Array.from(crypto.getRandomValues(new Uint8Array(n)))); } catch (e) { /* ignore */ }
 // X25519（Curve25519）：Workers 的 WebCrypto 不提供 X25519，用纯 JS 的 @noble/curves（esbuild 打进 bundle）
 import { x25519 } from "@noble/curves/ed25519.js";
 // 加密种子数据（AES-GCM，密钥由 SEED_KEY 派生；公开仓库仅存密文）
@@ -68,11 +70,16 @@ function latestQuoteMap(list) {
 }
 
 // ---------------- 账本重放（replay_balance） ----------------
+// 账本重放：支持传入已加载的 ledgers（管理端批量视图避免重复读库）
+function replayBalanceFrom(ledgers, tenant, klass, account) {
+  let total = 0;
+  for (const e of ledgers) {
+    if (e.tenant_id === tenant && e.class_id === klass && e.account_id === account) total += num(e.amount);
+  }
+  return r2(total);
+}
 async function replayBalance(env, tenant, klass, account) {
-  const evs = (await docAll(env, "ledger_events"))
-    .filter(e => e.tenant_id === tenant && e.class_id === klass && e.account_id === account)
-    .sort((a, b) => num(a.ts) - num(b.ts));
-  return r2(evs.reduce((s, e) => s + num(e.amount), 0));
+  return replayBalanceFrom(await docAll(env, "ledger_events"), tenant, klass, account);
 }
 
 // ---------------- 交易日 / 今昨仓（matching.trade_date / is_today_lot） ----------------
@@ -108,14 +115,12 @@ function consumeLots(lots, qty, nowTs) {
   return { today_qty: today, yes_qty: yes, margin_release: r2(release), remaining, closed_lots: closed };
 }
 
-// ---------------- 持仓重放（simpledb.get_positions） ----------------
-async function getPositions(env, tenant, klass, account) {
-  const insts = Object.fromEntries((await docAll(env, "instruments")).map(i => [i.symbol, i]));
-  const fills = (await docAll(env, "fills"))
+// 持仓重放（纯函数版：供批量视图复用已加载的 insts/fills/mm）
+function replayPositions(insts, fillsAll, mmVal, now, tenant, klass, account) {
+  const fills = fillsAll
     .filter(f => f.tenant_id === tenant && f.class_id === klass && f.account_id === account)
     .sort((a, b) => num(a.ts) - num(b.ts));
-  const mm = await getSetting(env, "margin_multiplier", 1);
-  const now = nowMs();
+  const mm = num(mmVal, 1);
   const st = new Map();
   for (const f of fills) {
     const sym = f.symbol;
@@ -157,6 +162,12 @@ async function getPositions(env, tenant, klass, account) {
     });
   }
   return out.sort((a, b) => a.symbol.localeCompare(b.symbol));
+}
+async function getPositions(env, tenant, klass, account) {
+  const [instsArr, fills, mmVal] = await Promise.all([
+    docAll(env, "instruments"), docAll(env, "fills"), getSetting(env, "margin_multiplier", 1)]);
+  const insts = Object.fromEntries(instsArr.map(i => [i.symbol, i]));
+  return replayPositions(insts, fills, mmVal, nowMs(), tenant, klass, account);
 }
 
 // ---------------- 设置 ----------------
@@ -262,6 +273,12 @@ async function currentClaims(req, env) {
   const token = h.startsWith("Bearer ") ? h.slice(7) : "";
   const p = await jwtVerify(token, jwtSecret(env));
   if (!p || p.typ !== "access") throw { code: "AUTH_INVALID", status: 401 };
+  // 登出吊销：logout 写入 KV rev:{jti}（TTL=剩余有效期），命中即 401
+  if (p.jti) {
+    let rv = null;
+    try { rv = await env.KV.get("rev:" + p.jti); } catch (e) { /* KV 异常不阻断 */ }
+    if (rv) throw { code: "AUTH_INVALID", status: 401 };
+  }
   return p;
 }
 
@@ -337,6 +354,19 @@ async function route(request, env, ctx) {
   // 采集端单向加密长连接会话（协议见 docs/collector_cloud_session_protocol_v1.md v1.2）
   // 只有采集端出站发起 WSS；云端不接受任何反向连接、不保存采集端地址。
   if (p === "/internal/v1/feed/session" && m === "GET") return await feedSession(request, env);
+
+  // 客户端实时长连接（JWT 鉴权，行情订阅推送 + demand 联动 + 参数/撤单回报广播）
+  if (p === "/ws" && m === "GET") return await wsEndpoint(request, env);
+
+  // 客户自助注册关闭（业务口径：新用户一律由代理/管理员在后台开户）
+  if (p === "/api/v1/auth/register" && m === "POST") return err("REGISTRATION_VIA_AGENT_ONLY", "REGISTRATION_VIA_AGENT_ONLY", 403);
+
+  // 审计日志超限清理（手动/定时维护入口；平时写入审计时节流自动触发）
+  if (p === "/__prune" && (m === "POST" || m === "GET")) {
+    const k = request.headers.get("x-seed-key") || url.searchParams.get("key") || "";
+    if (k !== seedKey(env)) return err("FORBIDDEN", "bad key", 403);
+    return json(await pruneAudit(env, true));
+  }
 
   // 一次性种子初始化（受保护；GET 用内嵌密文，POST 可用 body 覆盖）
   if (p === "/__seed" && (m === "POST" || m === "GET")) {
@@ -429,8 +459,10 @@ async function route(request, env, ctx) {
   const tenant = claims.tenant_id, klass = claims.class_id, account = claims.account_id;
 
   if (p === "/api/v1/me" && m === "GET") {
+    const u = findUserIn(await docAll(env, "users"), account);
     return json({ account_id: account, tenant_id: tenant, class_id: klass,
-      role: claims.role, agent_code: claims.agent_code, cash: await replayBalance(env, tenant, klass, account) });
+      role: claims.role, username: u ? (u.username || "") : (claims.username || ""),
+      agent_code: claims.agent_code || "", cash: await replayBalance(env, tenant, klass, account) });
   }
 
   // 合约主数据
@@ -488,7 +520,20 @@ async function route(request, env, ctx) {
     const orders = (await docAll(env, "orders"))
       .filter(o => o.tenant_id === tenant && o.class_id === klass && o.account_id === account)
       .sort((a, b) => num(b.created_at) - num(a.created_at)).slice(0, limit);
-    return json({ orders });
+    // 挂单状态回填：order_events（fill/recover → filled，cancel → cancelled），不修改原单
+    const pendIds = new Set(orders.filter(o => o.status === "pending").map(o => o.order_id));
+    if (pendIds.size) {
+      const evs = {};
+      for (const e of await docAll(env, "order_events")) {
+        if (pendIds.has(e.order_id) && !(e.order_id in evs)) evs[e.order_id] = e.action || "";
+      }
+      for (const o of orders) {
+        const act = evs[o.order_id];
+        if (act === "fill" || act === "recover") o.status = "filled";
+        else if (act === "cancel") o.status = "cancelled";
+      }
+    }
+    return json({ orders, items: orders });
   }
 
   // 下单预估
@@ -538,6 +583,10 @@ async function route(request, env, ctx) {
     for (const e of rows) await docPut(env, "audit_logs", docId(e), e, true);
     return json({ ok: true, written: rows.length });
   }
+
+  // 客户补充接口（logout/change-password/bars/撤单）+ 代理端 agent/* + 管理端 admin/*
+  const ext = await handleExtRoutes(request, env, p, m, url, claims);
+  if (ext) return ext;
 
   return err("NOT_FOUND", `no route ${m} ${p}`, 404);
 }
@@ -862,6 +911,11 @@ async function feedSession(request, env) {
     if (!st.closed && st.authed && st.keys) { try { await sendFrame({ t: "close", code, reason }); } catch (e) { /* ignore */ } }
     closeWith(code, reason);
   };
+  // 客户端订阅需求变化时，经本会话向采集端下发 demand.update（tick.ack 之外的第二类即时反馈）
+  st.notifyDemand = async (symbols) => {
+    if (st.closed || !st.authed || !st.keys) return;
+    try { await sendFrame({ t: "demand.update", symbols, version: wsDemandVersion, ts: nowMs() }); } catch (e) { /* ignore */ }
+  };
 
   // 首连帧失败回包：用 K_auth_s 加密 auth_fail（外层仍无任何业务明文）
   async function sendAuthFail(kAuthS, feedId, kid, code) {
@@ -931,6 +985,7 @@ async function feedSession(request, env) {
     const n2 = randBytes(12);
     const ct2 = await aesGcmEnc(kAuthS, n2, te.encode(JSON.stringify(okInner)), te.encode(`${PROTO}|auth|${feedId}|${kid}|s2c`));
     safeSend(JSON.stringify({ v: 1, t: "auth_ok", n: b64enc(n2), c: b64enc(ct2) }));
+    // 注：demand.update 仅在客户端订阅变化时推送（协议：订阅变化立即推送，不额外占首帧/环形缓冲）
 
     // 保活：空闲 20s 发 ping；10s 内未回 pong → close 4004
     const ka = setInterval(async () => {
@@ -1027,6 +1082,9 @@ async function feedSession(request, env) {
       if (seen.size > 4096) { for (const s of [...seen].slice(0, 1024)) seen.delete(s); }
       upserts.push(q);
       accepted += 1;
+      // 实时推送：只推给订阅了该合约的客户端连接（同 isolate 内）
+      wsPublish(sym, { type: "tick", data: { ...q }, ts: now });
+      lastFeedTickAt = now;
     }
     if (upserts.length) {
       const stmts = upserts.map(q => env.DB.prepare(
@@ -1087,7 +1145,10 @@ async function feedSession(request, env) {
     const unavailable = (m.unavailable && typeof m.unavailable === "object") ? m.unavailable : {};
     const release = Array.isArray(m.release) ? m.release : [];
     for (const s of accepted) { d.registered.add(s); delete d.unavailable[s]; }
-    for (const s of Object.keys(unavailable)) d.unavailable[s] = unavailable[s];
+    for (const s of Object.keys(unavailable)) {
+      d.unavailable[s] = unavailable[s];
+      wsPublish(s, { type: "symbol.unavailable", symbol: s, reason: d.unavailable[s], ts: nowMs() });
+    }
     for (const s of release) { d.registered.delete(s); d.symbols.delete(s); }
     d.version += 1;
     await sendFrame({ t: "register.result", ref: m.ref !== undefined ? m.ref : m.id, accepted,
@@ -1126,4 +1187,966 @@ async function feedSession(request, env) {
   // 本地 Node 回归环境不支持构造 101 Response，降级为同形对象供测试驱动。
   try { return new Response(null, { status: 101, webSocket: client }); }
   catch (e) { return { status: 101, webSocket: client, headers: new Headers(), ok: false }; }
+}
+
+// =====================================================================
+// 审计日志（audit_logs）与容量上限自动清理
+//   - 默认 audit_logs 最多保留 AUDIT_MAX_ROWS_DEFAULT 行（可用环境变量 AUDIT_MAX_ROWS 覆盖）
+//   - 每次写审计后按节流检查总量，超出后按 ts 最旧优先批量删除（每批 100）
+//   - 业务账本（ledger_events/fills/orders/order_events）不是日志，永不清理
+// =====================================================================
+const AUDIT_MAX_ROWS_DEFAULT = 50000;
+const AUDIT_PRUNE_MIN_INTERVAL_MS = 30000;
+let _lastAuditPruneAt = 0;
+const _auditThrottle = new Map();
+async function auditLog(env, t, c, actor, action, target, detail = "", throttleSec = 0) {
+  const now = nowMs();
+  try {
+    if (throttleSec > 0) {
+      const k = [t, c, actor, action, target].join("|");
+      const last = _auditThrottle.get(k) || 0;
+      if (now - last < throttleSec * 1000) return;
+      _auditThrottle.set(k, now);
+      if (_auditThrottle.size > 2000) { for (const [kk, ts] of _auditThrottle) if (now - ts > 3600000) _auditThrottle.delete(kk); }
+    }
+    const doc = { ts: now, tenant_id: t, class_id: c, actor_id: actor,
+      action, target: String(target ?? ""), ip: "", detail: String(detail ?? "").slice(0, 400) };
+    await docPut(env, "audit_logs", "aud-" + uid(), doc, true);
+    if (now - _lastAuditPruneAt > AUDIT_PRUNE_MIN_INTERVAL_MS) await pruneAudit(env, false);
+  } catch (e) { /* 审计写入失败不影响主流程 */ }
+}
+async function pruneAudit(env, force = false) {
+  const maxRows = Math.max(100, Math.trunc(num(env.AUDIT_MAX_ROWS, AUDIT_MAX_ROWS_DEFAULT)));
+  const now = nowMs();
+  if (!force && now - _lastAuditPruneAt < AUDIT_PRUNE_MIN_INTERVAL_MS) return { ok: true, skipped: true, max: maxRows };
+  _lastAuditPruneAt = now;
+  const cntRow = await env.DB.prepare("SELECT COUNT(*) c FROM docs WHERE collection=?").bind("audit_logs").first();
+  const total = num(cntRow && cntRow.c, 0);
+  let deleted = 0;
+  if (total > maxRows) {
+    const excess = total - maxRows;
+    const rs = await env.DB.prepare("SELECT id FROM docs WHERE collection=? ORDER BY CAST(json_extract(data,'$.ts') AS INTEGER) ASC, id ASC LIMIT ?")
+      .bind("audit_logs", excess).all();
+    const ids = (rs.results || []).map(r => r.id);
+    for (let i = 0; i < ids.length; i += 100) {
+      const stmts = ids.slice(i, i + 100).map(id => env.DB.prepare("DELETE FROM docs WHERE collection=? AND id=?").bind("audit_logs", String(id)));
+      await env.DB.batch(stmts);
+      deleted += stmts.length;
+    }
+  }
+  return { ok: true, max: maxRows, before: total, deleted, after: total - deleted };
+}
+
+// =====================================================================
+// 客户端实时长连接 /ws（行情订阅推送 + demand 联动 + 参数/撤单回报广播）
+//   协议对齐本机 FastAPI /ws：auth / auth.ok / ping / pong / subscribe /
+//   unsubscribe / subscribed / snapshot / tick / params / order /
+//   demand.listen / demand.update / auth.refresh / error
+//   说明：连接态与采集端会话一样保存在 isolate 内存；免费计划无 DO 时
+//   为「同 isolate 内广播」，跨 isolate 需后续接 Durable Object。
+// =====================================================================
+const MAX_SUBS = 30, MAX_WS_QUEUE = 64;
+const WS_SYMBOL_RE = /^[A-Za-z0-9_.\-]{1,32}$/;
+const WS_CLIENTS = new Set();
+const WS_BY_SYMBOL = new Map();
+const WS_BY_CLASS = new Map();
+const WS_DEMAND = new Map();
+const WS_DEMAND_LISTENERS = new Set();
+let wsDemandVersion = 0, lastFeedTickAt = 0;
+
+function wsAddToMap(map, key, conn) { let s = map.get(key); if (!s) { s = new Set(); map.set(key, s); } s.add(conn); }
+function wsDelFromMap(map, key, conn) { const s = map.get(key); if (!s) return; s.delete(conn); if (!s.size) map.delete(key); }
+function wsDropDemand(symbol) {
+  const left = num(WS_DEMAND.get(symbol), 0) - 1;
+  if (left > 0) WS_DEMAND.set(symbol, left); else WS_DEMAND.delete(symbol);
+  wsDemandVersion += 1;
+}
+function wsSend(conn, obj) { try { conn.ws.send(JSON.stringify(obj)); return true; } catch (e) { wsUnregister(conn); return false; } }
+function wsDemandSnapshot() {
+  const symbols = [...WS_DEMAND.keys()].sort();
+  const counts = {}; for (const s of symbols) counts[s] = WS_DEMAND.get(s);
+  return { symbols, counts, version: wsDemandVersion, registered: [], unavailable: {}, max: 50, ts: nowMs() };
+}
+function wsNotifyDemand() {
+  const symbols = [...WS_DEMAND.keys()].sort();
+  const frame = { type: "demand.update", symbols, version: wsDemandVersion, ts: nowMs() };
+  for (const c of [...WS_DEMAND_LISTENERS]) wsSend(c, frame);
+  for (const fs of ACTIVE_FEEDS.values()) { if (fs.notifyDemand) { try { fs.notifyDemand(symbols); } catch (e) { /* ignore */ } } }
+}
+function wsUnregister(conn) {
+  if (conn.closed) return;
+  conn.closed = true;
+  WS_DEMAND_LISTENERS.delete(conn);
+  if (conn.authed) {
+    WS_CLIENTS.delete(conn);
+    wsDelFromMap(WS_BY_CLASS, String(conn.claims.class_id || ""), conn);
+    for (const s of [...conn.symbols]) { wsDelFromMap(WS_BY_SYMBOL, s, conn); wsDropDemand(s); }
+    conn.symbols.clear();
+    wsNotifyDemand();
+  }
+}
+function wsPublish(symbol, frame) {
+  const set = WS_BY_SYMBOL.get(symbol);
+  if (!set || !set.size) return 0;
+  let sent = 0;
+  for (const conn of [...set]) { if (conn.authed && !conn.closed) { wsSend(conn, frame); sent++; } }
+  return sent;
+}
+function wsBroadcastAll(frame) {
+  let sent = 0;
+  for (const conn of [...WS_CLIENTS]) { if (conn.authed && !conn.closed && wsSend(conn, frame)) sent++; }
+  return sent;
+}
+function wsBroadcastClass(classId, frame) {
+  const set = WS_BY_CLASS.get(classId); if (!set) return 0;
+  let sent = 0;
+  for (const conn of [...set]) { if (conn.authed && !conn.closed && wsSend(conn, frame)) sent++; }
+  return sent;
+}
+function wsKickAccount(accountId) {
+  let n = 0;
+  for (const conn of [...WS_CLIENTS]) {
+    if (conn.claims && String(conn.claims.account_id) === String(accountId)) { conn.kick(); n++; }
+  }
+  return n;
+}
+function wsUpgradeResponse(client) {
+  try { return new Response(null, { status: 101, webSocket: client }); }
+  catch (e) { return { status: 101, webSocket: client, headers: new Headers(), ok: false }; }
+}
+
+async function wsEndpoint(request, env) {
+  const upg = (request.headers.get("upgrade") || "").toLowerCase();
+  if (upg !== "websocket") return err("UPGRADE_REQUIRED", "websocket upgrade required", 426);
+  // Origin 白名单：env.WS_ALLOWED_ORIGINS 逗号分隔；未配置不限制（原生 App 通常不带 Origin）
+  const origin = request.headers.get("origin") || "";
+  const allowOrigins = String(env.WS_ALLOWED_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean);
+  let pair;
+  try { pair = Object.values(new WebSocketPair()); } catch (e) { return err("WS_UNAVAILABLE", "websocket not supported", 500); }
+  const client = pair[0], server = pair[1];
+  server.accept();
+  if (origin && allowOrigins.length && !allowOrigins.includes(origin)) {
+    setTimeout(() => { try { server.close(1008, "ORIGIN_DENIED"); } catch (e) { /* ignore */ } }, 0);
+    return wsUpgradeResponse(client);
+  }
+  const url = new URL(request.url);
+  const conn = { ws: server, claims: null, symbols: new Set(), inflight: 0, dropped: 0, authed: false, closed: false };
+  let authTimer = null;
+
+  conn.kick = () => {
+    if (conn.closed) return;
+    try { server.send(JSON.stringify({ type: "error", code: "KICKED", message: "ACCOUNT_CLOSED" })); } catch (e) { /* ignore */ }
+    try { server.close(1008, "KICKED"); } catch (e) { /* ignore */ }
+    wsUnregister(conn);
+  };
+  const failAuth = (code) => {
+    wsSend(conn, { type: "error", code, message: code });
+    closeConn(1008, code);
+  };
+  const closeConn = (code, reason) => {
+    if (conn.closed) return;
+    wsUnregister(conn);
+    // 延后一拍到微任务/定时器再关底层连接：确保 101 响应已返回、客户端来得及收到 close 事件
+    setTimeout(() => { try { server.close(code, reason); } catch (e) { /* ignore */ } }, 0);
+  };
+
+  async function authenticate(token) {
+    const p = await jwtVerify(String(token || ""), jwtSecret(env));
+    if (!p || p.typ !== "access") return failAuth("AUTH_INVALID");
+    if (p.jti) {
+      let rv = null; try { rv = await env.KV.get("rev:" + p.jti); } catch (e) { /* ignore */ }
+      if (rv) return failAuth("AUTH_INVALID");
+    }
+    conn.claims = p; conn.authed = true;
+    WS_CLIENTS.add(conn);
+    wsAddToMap(WS_BY_CLASS, String(p.class_id || ""), conn);
+    if (authTimer) { clearTimeout(authTimer); authTimer = null; }
+    wsSend(conn, { type: "auth.ok", expires_in: ACCESS_TTL, kid: "v1" });
+  }
+
+  async function changeSub(list, remove) {
+    const clean = (Array.isArray(list) ? list : []).filter(s => typeof s === "string" && s && s.length <= 32 && WS_SYMBOL_RE.test(s));
+    if (remove) {
+      for (const s of clean) {
+        if (conn.symbols.delete(s)) { wsDelFromMap(WS_BY_SYMBOL, s, conn); wsDropDemand(s); }
+      }
+      return [...conn.symbols].sort();
+    }
+    const room = Math.max(0, MAX_SUBS - conn.symbols.size);
+    for (const s of clean.slice(0, room)) {
+      if (!conn.symbols.has(s)) {
+        conn.symbols.add(s); wsAddToMap(WS_BY_SYMBOL, s, conn);
+        WS_DEMAND.set(s, num(WS_DEMAND.get(s), 0) + 1); wsDemandVersion += 1;
+      }
+    }
+    return [...conn.symbols].sort();
+  }
+
+  async function onFrame(msg) {
+    if (!msg || typeof msg !== "object") { wsSend(conn, { type: "error", code: "BAD_FRAME" }); return; }
+    const type = msg.type;
+    if (type === "ping") { wsSend(conn, { type: "pong", ts: msg.ts }); return; }
+    if (type === "subscribe" || type === "unsubscribe") {
+      const before = new Set(conn.symbols);
+      const symbols = await changeSub(msg.symbols, type === "unsubscribe");
+      wsSend(conn, { type: "subscribed", symbols, pending: [] });
+      if (type === "subscribe") {
+        const added = symbols.filter(s => !before.has(s));
+        if (added.length) {
+          const qmap = latestQuoteMap(await docAll(env, "quotes"));
+          const items = {}; for (const s of added) if (qmap[s]) items[s] = qmap[s];
+          if (Object.keys(items).length) wsSend(conn, { type: "snapshot", items, ts: nowMs() });
+        }
+      }
+      wsNotifyDemand();
+      return;
+    }
+    if (type === "demand.listen") {
+      WS_DEMAND_LISTENERS.add(conn);
+      wsSend(conn, { type: "demand.update", ...wsDemandSnapshot() });
+      return;
+    }
+    if (type === "auth.refresh") {
+      const rc = await jwtVerify(String(msg.refresh_token || ""), jwtSecret(env) + "-refresh");
+      if (!rc || rc.typ !== "refresh") { wsSend(conn, { type: "error", code: "AUTH_INVALID" }); return; }
+      const users = await docAll(env, "users");
+      const u = users.find(x => (x.account_id || x._id) === rc.account_id);
+      if (!u || u.status !== "active") { wsSend(conn, { type: "error", code: "AUTH_INVALID" }); return; }
+      const base = { account_id: u.account_id || u._id, tenant_id: u.tenant_id, class_id: u.class_id,
+        role: u.role, agent_code: u.agent_code || "" };
+      const now = Math.floor(Date.now() / 1000);
+      const access = await jwtSign({ ...base, typ: "access", jti: uid(), iat: now, exp: now + ACCESS_TTL }, jwtSecret(env));
+      wsSend(conn, { type: "auth.ok", expires_in: ACCESS_TTL, kid: "v1", rotated_access_token: access });
+      return;
+    }
+    wsSend(conn, { type: "error", code: "UNKNOWN_FRAME" });
+  }
+
+  let chain = Promise.resolve();
+  server.addEventListener("message", (ev) => {
+    let data = ev.data;
+    if (typeof data !== "string") {
+      try {
+        const u8 = data instanceof ArrayBuffer ? new Uint8Array(data)
+          : (data && data.buffer) ? new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength) : new Uint8Array(data);
+        data = td.decode(u8);
+      } catch (e) { return; }
+    }
+    chain = chain.then(() => onMessage(data)).catch(() => { /* 单帧异常不拖垮连接 */ });
+  });
+  async function onMessage(text) {
+    if (conn.closed) return;
+    let msg; try { msg = JSON.parse(text); } catch (e) { wsSend(conn, { type: "error", code: "BAD_FRAME" }); return; }
+    if (!conn.authed) {
+      if (msg && msg.type === "auth") { await authenticate(msg.token); return; }
+      wsSend(conn, { type: "error", code: "AUTH_REQUIRED" });
+      return;
+    }
+    return await onFrame(msg);
+  }
+  server.addEventListener("close", () => wsUnregister(conn));
+  server.addEventListener("error", () => wsUnregister(conn));
+
+  const token = url.searchParams.get("token") || "";
+  if (token) { await authenticate(token); }
+  else { authTimer = setTimeout(() => { if (!conn.authed && !conn.closed) { try { server.send(JSON.stringify({ type: "error", code: "AUTH_TIMEOUT" })); } catch (e) {} closeConn(1008, "AUTH_TIMEOUT"); } }, 10000); }
+  return wsUpgradeResponse(client);
+}
+
+// =====================================================================
+// 管理端 / 代理端 / 客户补充接口 数据口径（对齐本机 simpledb.py + app.py）
+//   账本只追加：所有资金变动写 ledger_events，余额/权益一律重放得出
+// =====================================================================
+const httpErr = (code, status = 400) => { throw { code, message: code, status }; };
+const userAcc = (u) => String(u.account_id || u._id || "");
+const _ROLE_CN = { admin: "超级管理员", teacher: "超级管理员", agent: "代理", student: "客户" };
+
+function findUserIn(users, accountId) {
+  const id = String(accountId ?? "");
+  return users.find(u => userAcc(u) === id || String(u._id) === id) || null;
+}
+function userBrief(u) {
+  return { account_id: userAcc(u), username: u.username || "", role: u.role || "", status: u.status || "active",
+    agent_id: u.agent_id || "", agent_code: u.agent_code || "" };
+}
+function listAgentCustomersFrom(users, agentId, t, c) {
+  return users.filter(u => u.tenant_id === t && u.class_id === c && u.agent_id === agentId && (u.status || "active") !== "closed")
+    .sort((a, b) => num(a.created_at) - num(b.created_at))
+    .map(u => ({ account_id: userAcc(u), username: u.username || "", created_at: num(u.created_at, 0),
+      agent_code: u.agent_code || "", status: u.status || "active" }));
+}
+function isCustomerOf(users, agentId, accountId) {
+  return users.some(u => userAcc(u) === String(accountId) && u.agent_id === agentId);
+}
+function listAgentsFrom(users, t, c) {
+  return users.filter(u => u.tenant_id === t && u.class_id === c && u.role === "agent")
+    .sort((a, b) => num(a.created_at) - num(b.created_at))
+    .map(u => ({ account_id: userAcc(u), username: u.username || "", agent_code: u.agent_code || "",
+      status: u.status || "active", created_at: num(u.created_at, 0) }));
+}
+function listUsersAdminFrom(users, t, c, limit = 200) {
+  return users.filter(u => u.tenant_id === t && u.class_id === c)
+    .sort((a, b) => num(a.created_at) - num(b.created_at)).slice(0, limit)
+    .map(u => ({ account_id: userAcc(u), username: u.username || "", role: u.role || "",
+      status: u.status || "active", agent_code: u.agent_code || "", agent_id: u.agent_id || "",
+      created_at: num(u.created_at, 0), last_login_at: num(u.last_login_at, 0), closed_at: num(u.closed_at, 0) }));
+}
+// 批量视图上下文：一次读齐 users/instruments/quotes/fills/ledger_events/settings
+async function loadDataCtx(env) {
+  const [instsArr, quotesArr, fills, ledgers, users, settings] = await Promise.all([
+    docAll(env, "instruments"), docAll(env, "quotes"), docAll(env, "fills"),
+    docAll(env, "ledger_events"), docAll(env, "users"), docAll(env, "settings"),
+  ]);
+  const settingsMap = {}; for (const s of settings) settingsMap[s._id] = s.value;
+  return { instsArr, insts: Object.fromEntries(instsArr.map(i => [i.symbol, i])), quotesArr,
+    qmap: latestQuoteMap(quotesArr), fills, ledgers, users, settingsMap,
+    mm: num(settingsMap.margin_multiplier, 1) || 1, fm: num(settingsMap.fee_multiplier, 1) || 1 };
+}
+function sumLedgerFrom(ledgers, t, c, account, types) {
+  let total = 0;
+  for (const e of ledgers) {
+    if (e.tenant_id !== t || e.class_id !== c || e.account_id !== account) continue;
+    if (types && !types.includes(e.type)) continue;
+    total += num(e.amount, 0);
+  }
+  return r2(total);
+}
+function todayStartMs() {
+  const local = new Date(Date.now() + 8 * 3600 * 1000);
+  return Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - 8 * 3600 * 1000;
+}
+// 账户资金视图（唯一口径：账本重放 + 持仓重放 + 实时行情）
+function accountFundsFrom(ctx, tenant, klass, account) {
+  const cash = replayBalanceFrom(ctx.ledgers, tenant, klass, account);
+  const netIn = sumLedgerFrom(ctx.ledgers, tenant, klass, account,
+    ["deposit", "agent_transfer_in", "agent_charge_in", "agent_recall_out"]);
+  const positions = replayPositions(ctx.insts, ctx.fills, ctx.mm, nowMs(), tenant, klass, account);
+  let margin = 0, marginMtm = 0, floating = 0, notional = 0;
+  const rows = [];
+  for (const p of positions) {
+    const inst = ctx.insts[p.symbol] || {};
+    const mult = num(inst.multiplier, 1) || 1;
+    const rate = Math.round(num(inst.margin_rate, 0.1) * ctx.mm * 1e6) / 1e6;
+    const qty = Math.trunc(num(p.net_qty)), avg = num(p.avg_price);
+    const last = num((ctx.qmap[p.symbol] || {}).last, 0);
+    const priceForRisk = last > 0 ? last : avg;
+    const frozen = num(p.frozen_margin, 0);
+    const posMtm = r2(Math.abs(qty) * priceForRisk * mult * rate);
+    const rawPnl = qty ? (priceForRisk - avg) * qty * mult : 0;
+    margin += frozen; marginMtm += posMtm; floating += rawPnl;
+    notional += Math.abs(qty) * priceForRisk * mult;
+    rows.push({ symbol: p.symbol, net_qty: qty, avg_price: avg,
+      last: last ? Math.round(last * 10000) / 10000 : null, multiplier: mult, margin_rate: rate,
+      frozen_margin: r2(frozen), margin_mtm: posMtm, floating_pnl: r2(rawPnl),
+      notional: r2(Math.abs(qty) * priceForRisk * mult) });
+  }
+  margin = r2(margin); floating = r2(floating);
+  const equity = r2(cash + margin + floating);
+  return { cash, margin, margin_mtm: r2(marginMtm), floating_pnl: floating,
+    market_value: r2(notional), net_inflow: netIn, equity, pnl: r2(equity - netIn),
+    risk_ratio: equity > 0 ? Math.round((margin / equity) * 10000) / 10000 : null,
+    position_count: rows.length, positions: rows, margin_multiplier: ctx.mm };
+}
+function feeStatsFrom(fillsAll, tenant, klass, accountIds, todayStart) {
+  const acc = new Set((accountIds || []).map(String)), st = {};
+  for (const f of fillsAll) {
+    if (f.tenant_id !== tenant || f.class_id !== klass || !acc.has(String(f.account_id))) continue;
+    const k = String(f.account_id);
+    const s = st[k] || (st[k] = { count: 0, fee_total: 0, fee_today: 0, fee_open: 0, fee_close: 0, count_today: 0 });
+    const fee = num(f.fee, 0), ts = num(f.ts, 0);
+    s.count += 1; s.fee_total += fee;
+    if (ts >= todayStart) { s.fee_today += fee; s.count_today += 1; }
+    if (f.offset === "open") s.fee_open += fee; else s.fee_close += fee;
+  }
+  const out = {};
+  for (const [aid, v] of Object.entries(st)) out[aid] = { count: v.count, count_today: v.count_today,
+    fee_total: r2(v.fee_total), fee_today: r2(v.fee_today), fee_open: r2(v.fee_open), fee_close: r2(v.fee_close) };
+  return out;
+}
+// 手续费统计行（按客户；与 app._fee_stat_items 同字段）
+function feeStatItems(ctx, t, c, usersSubset, agentNames) {
+  const students = usersSubset.filter(u => u.role === "student");
+  const stats = feeStatsFrom(ctx.fills, t, c, students.map(userAcc), todayStartMs());
+  const items = [];
+  for (const u of students) {
+    const st = stats[userAcc(u)];
+    if (!st && u.status === "closed") continue;
+    items.push({
+      account_id: userAcc(u), username: u.username || "", status: u.status || "active",
+      agent_id: u.agent_id || "",
+      agent: u.agent_id ? (agentNames[u.agent_id] || "-") : "超管直开",
+      count: st ? st.count : 0, count_today: st ? st.count_today : 0,
+      fee_total: st ? st.fee_total : 0, fee_today: st ? st.fee_today : 0,
+      fee_open: st ? st.fee_open : 0, fee_close: st ? st.fee_close : 0,
+    });
+  }
+  items.sort((a, b) => b.fee_total - a.fee_total);
+  return items;
+}
+function agentTransferStatsFrom(ledgers, t, c, agentId) {
+  const outSum = sumLedgerFrom(ledgers, t, c, agentId, ["agent_transfer_out"]);
+  const chargeOut = sumLedgerFrom(ledgers, t, c, agentId, ["agent_charge_out"]);
+  const recallIn = sumLedgerFrom(ledgers, t, c, agentId, ["agent_recall_in"]);
+  return {
+    topup_total: sumLedgerFrom(ledgers, t, c, agentId, ["agent_topup"]),
+    adjust_total: sumLedgerFrom(ledgers, t, c, agentId, ["agent_quota_adjust"]),
+    deposit_total: sumLedgerFrom(ledgers, t, c, agentId, ["agent_deposit"]),
+    transferred_total: r2(-outSum), charged_total: r2(-chargeOut), recalled_total: r2(recallIn),
+    issued_total: r2(-outSum - chargeOut),
+  };
+}
+// 代理额度状态（账本口径：总额度 = 池可用 + 在外额度；与客户盈亏彻底脱钩）
+function agentPoolStateFrom(ctx, t, c, agentId) {
+  const stats = agentTransferStatsFrom(ctx.ledgers, t, c, agentId);
+  const customers = listAgentCustomersFrom(ctx.users, agentId, t, c);
+  const rows = customers.map(cu => ({ ...cu, ...accountFundsFrom(ctx, t, c, cu.account_id) }));
+  const used = r2(rows.reduce((s, r) => s + r.equity, 0));
+  const pool = replayBalanceFrom(ctx.ledgers, t, c, agentId);
+  const outstanding = r2(stats.issued_total - stats.recalled_total);
+  const quota = r2(pool + outstanding);
+  return { total_quota: quota, quota_total: quota, customer_equity_total: used, pool_balance: pool,
+    outstanding, quota_configured: Math.abs(quota) > 0.01, stats, customers: rows };
+}
+async function writeLedger(env, t, c, account, type, amount, note, operator = "", ref = "") {
+  const bal = await replayBalance(env, t, c, account);
+  const ev = { event_id: "ev-" + uid().replace(/-/g, "").slice(0, 16), tenant_id: t, class_id: c,
+    account_id: String(account), type, amount: r2(amount), balance_after: r2(bal + amount),
+    note: note || "", operator: operator || "", ref_transfer_id: ref || "", ts: nowMs() };
+  await docPut(env, "ledger_events", ev.event_id, ev, true);
+  return ev;
+}
+async function setSetting(env, key, value, actor = "") {
+  await docPut(env, "settings", key, { _id: key, value, updated_at: nowMs(), updated_by: actor });
+}
+async function createAccount(env, username, password, role, t, c, agentCode = "") {
+  if (!["teacher", "agent", "student"].includes(role)) return null;
+  const users = await docAll(env, "users");
+  if (users.some(u => u.tenant_id === t && u.username === username)) return null;
+  const id = "u-" + uid().replace(/-/g, "").slice(0, 12);
+  const doc = { _id: id, tenant_id: t, class_id: c, username, password_hash: bcrypt.hashSync(String(password), 10),
+    role, status: "active", created_at: nowMs() };
+  if (role === "agent") doc.agent_code = "AG" + uid().replace(/-/g, "").slice(0, 6).toUpperCase();
+  else if (agentCode) {
+    const ag = users.find(u => u.tenant_id === t && u.role === "agent" && u.agent_code === agentCode);
+    if (ag) { doc.agent_code = agentCode; doc.agent_id = userAcc(ag); }
+  }
+  await docPut(env, "users", id, doc);
+  const ret = { ...doc }; delete ret.password_hash; delete ret._id; ret.account_id = id;
+  return ret;
+}
+async function setUserStatus(env, accountId, status) {
+  if (!["active", "disabled"].includes(status)) return false;
+  const users = await docAll(env, "users");
+  const u = findUserIn(users, accountId);
+  if (!u) return false;
+  u.status = status; u.status_changed_at = nowMs();
+  await docPut(env, "users", String(u._id || u.account_id), u);
+  return true;
+}
+async function restoreAccount(env, t, c, accountId) {
+  const users = await docAll(env, "users");
+  const u = users.find(x => userAcc(x) === String(accountId) && x.tenant_id === t && x.class_id === c && x.status === "closed");
+  if (!u) return false;
+  u.status = "active"; u.restored_at = nowMs(); delete u.closed_at;
+  await docPut(env, "users", String(u._id || u.account_id), u);
+  return true;
+}
+async function closeAccount(env, ctx, t, c, accountId, voidBalance, operator) {
+  const user = findUserIn(ctx.users, accountId);
+  if (!user || user.tenant_id !== t || user.class_id !== c) return { ok: false, code: "USER_NOT_FOUND", detail: {} };
+  const role = user.role || "";
+  if (role === "admin" || role === "teacher") return { ok: false, code: "CANNOT_CLOSE_ADMIN", detail: {} };
+  if ((user.status || "active") === "closed") return { ok: false, code: "ALREADY_CLOSED", detail: { username: user.username } };
+  const aid = userAcc(user);
+  const cash = replayBalanceFrom(ctx.ledgers, t, c, aid);
+  const positions = replayPositions(ctx.insts, ctx.fills, ctx.mm, nowMs(), t, c, aid).filter(p => p.net_qty !== 0);
+  const detail = { username: user.username, role, cash, market_value: 0, open_positions: positions };
+  if (role === "student") {
+    if (positions.length) return { ok: false, code: "POSITIONS_NOT_EMPTY", detail };
+    if (Math.abs(cash) > 0.005) {
+      if (!voidBalance) return { ok: false, code: "BALANCE_NOT_ZERO", detail };
+      const ev = await writeLedger(env, t, c, aid, "withdraw", -cash, "销户作废余额（超管确认）", operator);
+      detail.voided = r2(cash); detail.void_event = ev.event_id; detail.cash = 0;
+    }
+  } else if (role === "agent") {
+    const customers = listAgentCustomersFrom(ctx.users, aid, t, c);
+    detail.customer_count = customers.length;
+    if (customers.length) return { ok: false, code: "AGENT_HAS_CUSTOMERS", detail };
+    detail.cash = replayBalanceFrom(ctx.ledgers, t, c, aid);
+  } else return { ok: false, code: "ROLE_NOT_SUPPORTED", detail };
+  user.status = "closed"; user.closed_at = nowMs();
+  await docPut(env, "users", String(user._id || user.account_id), user);
+  return { ok: true, code: "OK", detail };
+}
+
+// =====================================================================
+// 客户补充接口 / 代理端 / 管理端 路由分发
+// =====================================================================
+async function handleExtRoutes(request, env, p, m, url, claims) {
+  const tenant = claims.tenant_id, klass = claims.class_id, account = claims.account_id;
+  const role = claims.role || "";
+  const requireAgent = () => { if (role !== "agent") httpErr("AGENT_ONLY", 403); return String(account); };
+  const requireAdmin = () => { if (role !== "admin" && role !== "teacher") httpErr("ADMIN_ONLY", 403); return String(account); };
+
+  // ---------------- 客户补充接口 ----------------
+  if (p === "/api/v1/auth/logout" && m === "POST") {
+    if (claims.jti) {
+      const ttl = Math.max(1, num(claims.exp, Math.floor(Date.now() / 1000) + ACCESS_TTL) - Math.floor(Date.now() / 1000));
+      try { await env.KV.put("rev:" + claims.jti, "1", { expirationTtl: ttl }); } catch (e) { /* ignore */ }
+    }
+    return json({ ok: true });
+  }
+
+  if (p === "/api/v1/auth/change-password" && m === "POST") {
+    const b = await request.json().catch(() => ({}));
+    const newPwd = String(b.new_password || "");
+    if (newPwd.length < 6) return err("PASSWORD_TOO_SHORT");
+    if (newPwd.length > 64) return err("PASSWORD_TOO_LONG");
+    const users = await docAll(env, "users");
+    const u = users.find(x => userAcc(x) === String(account) && (x.status || "active") === "active");
+    if (!u) return err("AUTH_INVALID", "AUTH_INVALID", 401);
+    const username = u.username || "";
+    if (!(await verifyPassword(u.password_hash || "", String(b.old_password || "")))) {
+      await auditLog(env, tenant, klass, account, "password.change_failed", username, "", 30);
+      return err("OLD_PASSWORD_WRONG", "OLD_PASSWORD_WRONG", 401);
+    }
+    if (await verifyPassword(u.password_hash || "", newPwd)) return err("SAME_AS_OLD_PASSWORD");
+    u.password_hash = bcrypt.hashSync(newPwd, 10);
+    u.password_changed_at = nowMs();
+    await docPut(env, "users", String(u._id || u.account_id), u);
+    await auditLog(env, tenant, klass, account, "password.changed", username);
+    return json({ ok: true, message: "密码已修改，下次登录请使用新密码" });
+  }
+
+  if (p === "/api/v1/market/bars" && m === "GET") {
+    const symbol = url.searchParams.get("symbol") || "";
+    const freq = url.searchParams.get("freq") || "1m";
+    const limit = Math.min(Math.max(Math.trunc(num(url.searchParams.get("limit"), 200)), 1), 1000);
+    const bars = (await docAll(env, "bars"))
+      .filter(x => (!symbol || x.symbol === symbol) && String(x.period || "1m") === freq)
+      .sort((a, b) => num(b.end_ts) - num(a.end_ts)).slice(0, limit).reverse();
+    return json({ symbol, freq, limit, items: bars, count: bars.length });
+  }
+
+  // 撤单：只追加 cancel 事件，不修改原单（只追加铁律）
+  const delM = m === "DELETE" ? p.match(/^\/api\/v1\/orders\/([^/]+)$/) : null;
+  if (delM) {
+    const orderId = decodeURIComponent(delM[1]);
+    const orders = await docAll(env, "orders");
+    const order = orders.find(o => String(o.order_id ?? o._id) === orderId
+      && o.tenant_id === tenant && o.class_id === klass && o.account_id === account);
+    if (!order) return err("ORDER_NOT_FOUND", "ORDER_NOT_FOUND", 404);
+    if (order.status !== "pending") return json({ ok: false, reason: "ORDER_NOT_PENDING", status: order.status });
+    const fills = await docAll(env, "fills");
+    if (fills.some(f => f.order_id === orderId)) return json({ ok: false, reason: "ORDER_ALREADY_FILLED", status: "filled" });
+    const events = await docAll(env, "order_events");
+    if (events.some(e => e.event_id === "cancel-" + orderId)) return json({ ok: false, reason: "ORDER_ALREADY_CANCELLED", status: "cancelled" });
+    const ev = { event_id: "cancel-" + orderId, order_id: orderId, tenant_id: tenant, class_id: klass,
+      account_id: account, action: "cancel", ts: nowMs() };
+    await docPut(env, "order_events", ev.event_id, ev, true);
+    await auditLog(env, tenant, klass, account, "order.cancel", orderId);
+    wsBroadcastClass(klass, { type: "order", data: { order_id: orderId, status: "cancelled", account_id: account }, ts: nowMs() });
+    return json({ ok: true, order_id: orderId });
+  }
+
+  // ---------------- 代理端 /api/v1/agent/* ----------------
+  if (p.startsWith("/api/v1/agent/")) {
+    const agentId = requireAgent();
+
+    if (p === "/api/v1/agent/customers/create" && m === "POST") {
+      const b = await request.json().catch(() => ({}));
+      if ((b.role || "student") !== "student") return err("AGENT_CAN_ONLY_CREATE_STUDENT");
+      const username = String(b.username || "").trim();
+      if (!username) return err("CREDENTIALS_REQUIRED");
+      if (String(b.password || "").length < 6) return err("PASSWORD_TOO_SHORT");
+      const code = claims.agent_code || "";
+      const created = await createAccount(env, username, String(b.password || ""), "student", tenant, klass, code);
+      if (!created) return err("USERNAME_TAKEN", "USERNAME_TAKEN", 409);
+      // 强制归属本代理（忽略前端传入的其他 agent_code，防止越权挂户）
+      if (created.agent_id !== agentId) {
+        const users = await docAll(env, "users");
+        const u = findUserIn(users, created.account_id);
+        if (u) { u.agent_id = agentId; u.agent_code = code; await docPut(env, "users", userAcc(u), u); }
+        created.agent_id = agentId; created.agent_code = code;
+      }
+      await auditLog(env, tenant, klass, agentId, "agent.create_customer", username, "agent_code=" + code);
+      return json({ ok: true, ...created });
+    }
+
+    if (p === "/api/v1/agent/customers" && m === "GET") {
+      const ctx = await loadDataCtx(env);
+      const customers = listAgentCustomersFrom(ctx.users, agentId, tenant, klass);
+      const items = customers.map(cu => ({ ...cu, ...accountFundsFrom(ctx, tenant, klass, cu.account_id) }));
+      const totalPnl = r2(items.reduce((s, i) => s + i.pnl, 0));
+      await auditLog(env, tenant, klass, agentId, "agent.view_customers", String(items.length), "total_pnl=" + totalPnl);
+      return json({ items, customer_count: items.length, total_pnl: totalPnl });
+    }
+
+    if (p === "/api/v1/agent/orders" && m === "GET") {
+      const aid = url.searchParams.get("account_id") || "";
+      const limit = Math.min(Math.max(Math.trunc(num(url.searchParams.get("limit"), 50)), 1), 500);
+      const users = await docAll(env, "users");
+      if (!aid || !isCustomerOf(users, agentId, aid)) {
+        await auditLog(env, tenant, klass, agentId, "agent.denied", aid, "not owned");
+        return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
+      }
+      const orders = (await docAll(env, "orders"))
+        .filter(o => o.tenant_id === tenant && o.class_id === klass && o.account_id === aid)
+        .sort((a, b) => num(b.created_at) - num(a.created_at)).slice(0, limit);
+      await auditLog(env, tenant, klass, agentId, "agent.view_orders", aid, "n=" + orders.length);
+      return json({ account_id: aid, items: orders, orders });
+    }
+
+    if (p === "/api/v1/agent/summary" && m === "GET") {
+      const ctx = await loadDataCtx(env);
+      const customers = listAgentCustomersFrom(ctx.users, agentId, tenant, klass);
+      const funds = customers.map(cu => accountFundsFrom(ctx, tenant, klass, cu.account_id));
+      return json({ agent_id: agentId, invite_code: claims.agent_code || "", customer_count: customers.length,
+        total_equity: r2(funds.reduce((s, f) => s + f.equity, 0)),
+        total_pnl: r2(funds.reduce((s, f) => s + f.pnl, 0)) });
+    }
+
+    if (p === "/api/v1/agent/fee-stats" && m === "GET") {
+      const ctx = await loadDataCtx(env);
+      const customers = listAgentCustomersFrom(ctx.users, agentId, tenant, klass);
+      const subset = customers.map(cu => ({ account_id: cu.account_id, username: cu.username,
+        role: "student", status: cu.status, agent_id: agentId }));
+      const items = feeStatItems(ctx, tenant, klass, subset, {});
+      await auditLog(env, tenant, klass, agentId, "agent.view_fee_stats", String(items.length), "", 60);
+      return json({ items, fee_total: r2(items.reduce((s, i) => s + i.fee_total, 0)),
+        fee_today: r2(items.reduce((s, i) => s + i.fee_today, 0)), customer_count: items.length });
+    }
+
+    if (p === "/api/v1/agent/pool" && m === "GET") {
+      const ctx = await loadDataCtx(env);
+      const st = agentPoolStateFrom(ctx, tenant, klass, agentId);
+      await auditLog(env, tenant, klass, agentId, "agent.view_pool", "pool=" + st.pool_balance);
+      return json({ agent_id: agentId, invite_code: claims.agent_code || "",
+        total_quota: st.total_quota, quota_configured: st.quota_configured,
+        pool_balance: st.pool_balance, quota_total: st.quota_total,
+        customer_equity_total: st.customer_equity_total, outstanding: st.outstanding,
+        ...st.stats, customer_count: st.customers.length, customers: st.customers,
+        total_customer_equity: st.customer_equity_total });
+    }
+
+    if (p === "/api/v1/agent/charge" && m === "POST") {
+      const b = await request.json().catch(() => ({}));
+      const amount = r2(num(b.amount));
+      if (!(amount > 0)) return err("AMOUNT_MUST_BE_POSITIVE");
+      const ctx = await loadDataCtx(env);
+      if (!isCustomerOf(ctx.users, agentId, b.account_id)) {
+        await auditLog(env, tenant, klass, agentId, "agent.charge_denied", b.account_id, "not owned");
+        return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
+      }
+      const st = agentPoolStateFrom(ctx, tenant, klass, agentId);
+      if (st.pool_balance <= 0) {
+        await auditLog(env, tenant, klass, agentId, "agent.charge_denied", b.account_id, `no quota, pool=${st.pool_balance} total=${st.total_quota}`);
+        return err("NO_QUOTA");
+      }
+      if (st.pool_balance + 1e-9 < amount) {
+        await auditLog(env, tenant, klass, agentId, "agent.charge_failed", b.account_id, `amount=${amount} INSUFFICIENT_POOL pool=${st.pool_balance}`);
+        return err("INSUFFICIENT_POOL");
+      }
+      const note = String(b.note || "");
+      const rid = "ch-" + uid().replace(/-/g, "").slice(0, 12);
+      await writeLedger(env, tenant, klass, agentId, "agent_charge_out", -amount, note || "给客户充值", agentId, rid);
+      const ev = await writeLedger(env, tenant, klass, b.account_id, "agent_charge_in", amount, note || "代理充值", agentId, rid);
+      await auditLog(env, tenant, klass, agentId, "agent.charge", b.account_id, `amount=${amount} note=${note}`);
+      const after = agentPoolStateFrom(await loadDataCtx(env), tenant, klass, agentId);
+      return json({ ok: true, account_id: b.account_id, amount, total_quota: after.total_quota,
+        pool_balance: after.pool_balance, quota_total: after.quota_total, customer_balance_after: ev.balance_after });
+    }
+
+    if (p === "/api/v1/agent/recall" && m === "POST") {
+      const b = await request.json().catch(() => ({}));
+      const amount = r2(num(b.amount));
+      if (!(amount > 0)) return err("AMOUNT_MUST_BE_POSITIVE");
+      const ctx = await loadDataCtx(env);
+      if (!isCustomerOf(ctx.users, agentId, b.account_id)) {
+        await auditLog(env, tenant, klass, agentId, "agent.recall_denied", b.account_id, "not owned");
+        return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
+      }
+      const avail = replayBalanceFrom(ctx.ledgers, tenant, klass, b.account_id);
+      if (avail + 1e-9 < amount) {
+        await auditLog(env, tenant, klass, agentId, "agent.recall_failed", b.account_id, `amount=${amount} INSUFFICIENT_CUSTOMER_FUNDS`);
+        return err("INSUFFICIENT_CUSTOMER_FUNDS");
+      }
+      const note = String(b.note || "");
+      const rid = "rc-" + uid().replace(/-/g, "").slice(0, 12);
+      await writeLedger(env, tenant, klass, b.account_id, "agent_recall_out", -amount, note || "代理回收资金", agentId, rid);
+      await writeLedger(env, tenant, klass, agentId, "agent_recall_in", amount, note || "代理回收资金", agentId, rid);
+      await auditLog(env, tenant, klass, agentId, "agent.recall", b.account_id, `amount=${amount} note=${note}`);
+      const afterCtx = await loadDataCtx(env);
+      const after = agentPoolStateFrom(afterCtx, tenant, klass, agentId);
+      return json({ ok: true, account_id: b.account_id, amount, total_quota: after.total_quota,
+        pool_balance: after.pool_balance, customer_balance_after: replayBalanceFrom(afterCtx.ledgers, tenant, klass, b.account_id) });
+    }
+
+    if (p === "/api/v1/agent/customer-ledger" && m === "GET") {
+      const aid = url.searchParams.get("account_id") || "";
+      const limit = Math.min(Math.max(Math.trunc(num(url.searchParams.get("limit"), 20)), 1), 500);
+      const users = await docAll(env, "users");
+      if (!isCustomerOf(users, agentId, aid)) return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
+      const ledgers = await docAll(env, "ledger_events");
+      const items = ledgers.filter(e => e.tenant_id === tenant && e.class_id === klass && e.account_id === aid)
+        .sort((a, b) => num(b.ts) - num(a.ts)).slice(0, limit)
+        .map(e => ({ type: e.type, amount: e.amount, balance_after: e.balance_after, note: e.note || "", ts: e.ts }));
+      await auditLog(env, tenant, klass, agentId, "agent.view_customer_ledger", aid);
+      return json({ account_id: aid, items, balance: replayBalanceFrom(ledgers, tenant, klass, aid) });
+    }
+  }
+
+  // ---------------- 管理端 /api/v1/admin/* ----------------
+  if (p.startsWith("/api/v1/admin/")) {
+    const adminId = requireAdmin();
+
+    if (p === "/api/v1/admin/status" && m === "GET") {
+      const now = nowMs();
+      const latest = latestQuoteMap(await docAll(env, "quotes"));
+      let connections = 0, subscriptions = 0;
+      for (const c of WS_CLIENTS) { connections++; subscriptions += c.symbols.size; }
+      let feedSessions = 0; for (const fs of ACTIVE_FEEDS.values()) if (!fs.closed) feedSessions++;
+      const out = { ts: now,
+        ws: { connections, subscriptions, max_subs_per_conn: MAX_SUBS, max_queue: MAX_WS_QUEUE },
+        feed: { active_sessions: feedSessions, fresh: lastFeedTickAt > 0 && (now - lastFeedTickAt) <= 30000,
+          last_ingest_age_ms: lastFeedTickAt ? now - lastFeedTickAt : null, feed_timeout_seconds: 30,
+          latest_symbols: Object.keys(latest).sort() },
+        auth: { current_kid: "v1", rotate_seconds: 0, access_ttl_seconds: ACCESS_TTL, dev_login_enabled: false },
+        db: { ok: true, type: "d1" }, matching_rules: "real-futures-v3" };
+      await auditLog(env, tenant, klass, adminId, "admin.view_status", "system", "", 60);
+      return json(out);
+    }
+
+    if (p === "/api/v1/admin/feed" && m === "GET") {
+      const snap = wsDemandSnapshot();
+      const registered = new Set(), unavailable = {};
+      for (const r of FEED_RUNTIME.values()) {
+        for (const s of r.demand.registered) registered.add(s);
+        Object.assign(unavailable, r.demand.unavailable || {});
+      }
+      const per = {};
+      for (const [s, set] of WS_BY_SYMBOL) per[s] = set.size;
+      await auditLog(env, tenant, klass, adminId, "admin.view_feed", "demand", "", 60);
+      return json({ ...snap, registered: [...registered].sort(), unavailable, per_symbol_connections: per });
+    }
+
+    if (p === "/api/v1/admin/users" && m === "GET") {
+      const limit = Math.min(Math.max(Math.trunc(num(url.searchParams.get("limit"), 200)), 1), 1000);
+      const users = await docAll(env, "users");
+      const items = listUsersAdminFrom(users, tenant, klass, limit);
+      await auditLog(env, tenant, klass, adminId, "admin.view_users", String(items.length));
+      return json({ items, count: items.length });
+    }
+
+    if (p === "/api/v1/admin/fee-stats" && m === "GET") {
+      const ctx = await loadDataCtx(env);
+      const usersAll = listUsersAdminFrom(ctx.users, tenant, klass, 500);
+      const agentNames = {}; for (const u of usersAll) if (u.role === "agent") agentNames[u.account_id] = u.username;
+      const items = feeStatItems(ctx, tenant, klass, usersAll, agentNames);
+      const byAgent = new Map();
+      for (const i of items) {
+        const key = i.agent_id || "-";
+        let row = byAgent.get(key);
+        if (!row) { row = { agent_id: key, agent: key === "-" ? "超管直开" : (agentNames[key] || "-"), customer_count: 0, fee_total: 0, fee_today: 0 }; byAgent.set(key, row); }
+        row.customer_count += 1; row.fee_total = r2(row.fee_total + i.fee_total); row.fee_today = r2(row.fee_today + i.fee_today);
+      }
+      await auditLog(env, tenant, klass, adminId, "admin.view_fee_stats", String(items.length), "", 60);
+      return json({ items, agents: [...byAgent.values()].sort((a, b) => b.fee_total - a.fee_total),
+        fee_total: r2(items.reduce((s, i) => s + i.fee_total, 0)), fee_today: r2(items.reduce((s, i) => s + i.fee_today, 0)),
+        customer_count: items.length });
+    }
+
+    // 用户动作：/admin/users/{account_id}/status|close|restore
+    const actM = p.match(/^\/api\/v1\/admin\/users\/([^/]+)\/(status|close|restore)$/);
+    if (actM && m === "POST") {
+      const targetId = decodeURIComponent(actM[1]), action = actM[2];
+      if (action === "status") {
+        if (targetId === adminId) return err("CANNOT_DISABLE_SELF");
+        const b = await request.json().catch(() => ({}));
+        const ok = await setUserStatus(env, targetId, b.status);
+        if (!ok) return err("USER_NOT_FOUND", "USER_NOT_FOUND", 404);
+        await auditLog(env, tenant, klass, adminId, `admin.user_${b.status}`, targetId);
+        return json({ ok: true, account_id: targetId, status: b.status });
+      }
+      if (action === "close") {
+        if (targetId === adminId) return err("CANNOT_CLOSE_SELF");
+        const b = await request.json().catch(() => ({}));
+        const ctx = await loadDataCtx(env);
+        const r = await closeAccount(env, ctx, tenant, klass, targetId, !!b.void_balance, adminId);
+        if (!r.ok) {
+          await auditLog(env, tenant, klass, adminId, "admin.user_close_denied", targetId,
+            `${r.code} ${JSON.stringify(r.detail)}`.slice(0, 400));
+          return err(r.code, r.code, r.code === "USER_NOT_FOUND" ? 404 : 400);
+        }
+        const kicked = wsKickAccount(targetId);
+        await auditLog(env, tenant, klass, adminId, "admin.user_closed", targetId,
+          `role=${r.detail.role} cash=${r.detail.cash} kicked_ws=${kicked}`);
+        return json({ ok: true, account_id: targetId, status: "closed", kicked_ws: kicked, ...r.detail });
+      }
+      if (action === "restore") {
+        const ok = await restoreAccount(env, tenant, klass, targetId);
+        if (!ok) return err("NOT_CLOSED_OR_NOT_FOUND", "NOT_CLOSED_OR_NOT_FOUND", 404);
+        await auditLog(env, tenant, klass, adminId, "admin.user_restored", targetId);
+        return json({ ok: true, account_id: targetId, status: "active" });
+      }
+    }
+
+    if (p === "/api/v1/admin/summary" && m === "GET") {
+      const [users, orders, fills, ledgers, audits] = await Promise.all([
+        docAll(env, "users"), docAll(env, "orders"), docAll(env, "fills"),
+        docAll(env, "ledger_events"), docAll(env, "audit_logs")]);
+      const cnt = (arr) => arr.filter(x => x.tenant_id === tenant && x.class_id === klass).length;
+      await auditLog(env, tenant, klass, adminId, "admin.view_summary", `${tenant}/${klass}`);
+      return json({ tenant_id: tenant, class_id: klass, user_count: cnt(users), order_count: cnt(orders),
+        fill_count: cnt(fills), ledger_event_count: cnt(ledgers), audit_log_count: cnt(audits), ts: nowMs() });
+    }
+
+    if (p === "/api/v1/admin/agents" && m === "GET") {
+      const ctx = await loadDataCtx(env);
+      const agents = listAgentsFrom(ctx.users, tenant, klass);
+      const items = agents.map(ag => {
+        const st = agentPoolStateFrom(ctx, tenant, klass, ag.account_id);
+        return { ...ag, ...st.stats, total_quota: st.total_quota, quota_total: st.quota_total,
+          quota_configured: st.quota_configured, pool_balance: st.pool_balance, outstanding: st.outstanding,
+          customer_count: st.customers.length, customer_equity_total: st.customer_equity_total };
+      });
+      await auditLog(env, tenant, klass, adminId, "admin.view_agents", String(items.length));
+      return json({ items, count: items.length,
+        pool_total: r2(items.reduce((s, i) => s + i.pool_balance, 0)),
+        total_quota: r2(items.reduce((s, i) => s + i.total_quota, 0)),
+        quota_total: r2(items.reduce((s, i) => s + i.quota_total, 0)),
+        customer_recharge_total: r2(items.reduce((s, i) => s + i.issued_total, 0)),
+        customer_equity_total: r2(items.reduce((s, i) => s + i.customer_equity_total, 0)) });
+    }
+
+    if (p === "/api/v1/admin/agents/topup" && m === "POST") {
+      const b = await request.json().catch(() => ({}));
+      const amount = r2(num(b.amount));
+      if (!(amount > 0)) {
+        await auditLog(env, tenant, klass, adminId, "admin.agent_topup_denied", b.agent_id, `amount=${b.amount} 非正数，额度只增不减`);
+        return err("AMOUNT_MUST_BE_POSITIVE");
+      }
+      const users = await docAll(env, "users");
+      const agentIds = listAgentsFrom(users, tenant, klass).map(a => a.account_id);
+      if (!agentIds.includes(String(b.agent_id))) return err("AGENT_NOT_FOUND", "AGENT_NOT_FOUND", 404);
+      await writeLedger(env, tenant, klass, b.agent_id, "agent_topup", amount, b.note || "超管配置额度", adminId);
+      await auditLog(env, tenant, klass, adminId, "admin.agent_topup", b.agent_id, `amount=${amount} note=${b.note || ""}`);
+      const after = agentPoolStateFrom(await loadDataCtx(env), tenant, klass, b.agent_id);
+      return json({ ok: true, agent_id: b.agent_id, amount, total_quota: after.total_quota,
+        pool_balance: after.pool_balance, quota_total: after.quota_total });
+    }
+
+    if (p === "/api/v1/admin/agents/quota" && m === "POST") {
+      const b = await request.json().catch(() => ({}));
+      const target = r2(num(b.total_quota));
+      if (target < 0) return err("QUOTA_MUST_BE_NON_NEGATIVE");
+      const users = await docAll(env, "users");
+      const agentIds = listAgentsFrom(users, tenant, klass).map(a => a.account_id);
+      if (!agentIds.includes(String(b.agent_id))) return err("AGENT_NOT_FOUND", "AGENT_NOT_FOUND", 404);
+      const st = agentPoolStateFrom(await loadDataCtx(env), tenant, klass, b.agent_id);
+      const current = st.total_quota, outstanding = st.outstanding;
+      if (target + 1e-9 < outstanding) {
+        await auditLog(env, tenant, klass, adminId, "admin.agent_quota_denied", b.agent_id, `target=${target} < outstanding=${outstanding}`);
+        return err("QUOTA_BELOW_OUTSTANDING");
+      }
+      const delta = r2(target - current);
+      if (Math.abs(delta) >= 0.01) await writeLedger(env, tenant, klass, b.agent_id, "agent_quota_adjust", delta, b.note || "超管调整总额度", adminId);
+      await auditLog(env, tenant, klass, adminId, "admin.agent_quota_set", b.agent_id, `${current} -> ${target} (delta=${delta}) note=${b.note || ""}`);
+      const after = agentPoolStateFrom(await loadDataCtx(env), tenant, klass, b.agent_id);
+      return json({ ok: true, agent_id: b.agent_id, before: current, delta, total_quota: after.total_quota,
+        pool_balance: after.pool_balance, customer_equity_total: after.customer_equity_total });
+    }
+
+    if (p === "/api/v1/admin/users" && m === "POST") {
+      const b = await request.json().catch(() => ({}));
+      if (!["teacher", "agent", "student"].includes(b.role)) return err("ROLE_NOT_ALLOWED");
+      if (String(b.password || "").length < 6) return err("PASSWORD_TOO_SHORT");
+      const username = String(b.username || "").trim();
+      if (!username) return err("CREDENTIALS_REQUIRED");
+      const created = await createAccount(env, username, String(b.password || ""), b.role, tenant, klass, b.agent_code || "");
+      if (!created) return err("USERNAME_TAKEN", "USERNAME_TAKEN", 409);
+      if (b.role === "student" && b.agent_code && !created.agent_id)
+        await auditLog(env, tenant, klass, adminId, "admin.create_user_warn", username, "agent_code invalid");
+      await auditLog(env, tenant, klass, adminId, `admin.create_${b.role}`, username);
+      return json({ ok: true, ...created });
+    }
+
+    if (p === "/api/v1/admin/accounts" && m === "GET") {
+      const ctx = await loadDataCtx(env);
+      const usersAll = listUsersAdminFrom(ctx.users, tenant, klass, 500);
+      const items = usersAll.map(u => {
+        if (u.role === "agent") {
+          const st = agentPoolStateFrom(ctx, tenant, klass, u.account_id);
+          return { ...u, role_cn: "代理", cash: st.pool_balance, market_value: 0, margin: 0, floating_pnl: 0,
+            risk_ratio: null, equity: st.pool_balance, pnl: null, total_quota: st.total_quota,
+            quota_total: st.quota_total, customer_equity_total: st.customer_equity_total, kind: "pool" };
+        }
+        if (u.role === "admin" || u.role === "teacher") {
+          return { ...u, role_cn: "超级管理员", cash: null, market_value: null, margin: null,
+            floating_pnl: null, risk_ratio: null, equity: null, pnl: null, kind: "sys" };
+        }
+        return { ...u, role_cn: "客户", ...accountFundsFrom(ctx, tenant, klass, u.account_id), kind: "customer" };
+      });
+      await auditLog(env, tenant, klass, adminId, "admin.view_accounts", String(items.length), "", 60);
+      const cust = items.filter(i => i.kind === "customer");
+      return json({ items, count: items.length,
+        customer_cash_total: r2(cust.reduce((s, i) => s + i.cash, 0)),
+        customer_equity_total: r2(cust.reduce((s, i) => s + i.equity, 0)),
+        customer_margin_total: r2(cust.reduce((s, i) => s + (i.margin || 0), 0)),
+        customer_floating_total: r2(cust.reduce((s, i) => s + (i.floating_pnl || 0), 0)),
+        margin_multiplier: ctx.mm, fee_multiplier: ctx.fm });
+    }
+
+    if (p === "/api/v1/admin/margin-config" && m === "GET") {
+      const ctx = await loadDataCtx(env);
+      const rows = [];
+      for (const sym of Object.keys(ctx.insts).sort()) {
+        const inst = ctx.insts[sym];
+        if (inst.status !== undefined && inst.status !== null && inst.status !== "active") continue;
+        const mult = num(inst.multiplier, 1) || 1, base = num(inst.margin_rate, 0.1) || 0.1;
+        const cr = num(inst.commission_rate, 0), cpl = num(inst.commission_per_lot, 0);
+        const last = num((ctx.qmap[sym] || {}).last, 0);
+        const px = last || num(inst.pre_close, 0);
+        const fee1 = cpl > 0 ? cpl : r2(px * mult * cr);
+        rows.push({ symbol: sym, name: inst.name || sym, exchange: inst.exchange || "", multiplier: mult,
+          tick_size: num(inst.tick_size, 0), margin_rate_base: base,
+          margin_rate: Math.round(base * ctx.mm * 1e8) / 1e8, commission_rate: cr, commission_per_lot: cpl,
+          fee_per_lot: r2((fee1 || 0) * ctx.fm), close_today_rate: num(inst.close_today_rate, 0),
+          close_today_free: !!inst.close_today_free, last: last || null, notional_per_lot: r2(px * mult),
+          margin_per_lot: r2(px * mult * base * ctx.mm), updated_at: inst.updated_at });
+      }
+      await auditLog(env, tenant, klass, adminId, "admin.view_margin_config", String(rows.length), "", 60);
+      return json({ multiplier: ctx.mm, min: 0.1, max: 5.0, fee_multiplier: ctx.fm,
+        fee_min: 0.1, fee_max: 5.0, instruments: rows });
+    }
+
+    if (p === "/api/v1/admin/margin-config" && m === "POST") {
+      const b = await request.json().catch(() => ({}));
+      const val = Number(b.multiplier);
+      if (!isFinite(val)) return err("INVALID_MULTIPLIER");
+      if (!(val >= 0.1 && val <= 5.0)) return err("MARGIN_MULTIPLIER_OUT_OF_RANGE");
+      const settings = await docAll(env, "settings");
+      const smap = {}; for (const s of settings) smap[s._id] = s.value;
+      const before = num(smap.margin_multiplier, 1) || 1;
+      const next = Math.round(val * 10000) / 10000;
+      await setSetting(env, "margin_multiplier", next, adminId);
+      const detail = [`margin ${before} -> ${next}`];
+      let feeNext = num(smap.fee_multiplier, 1) || 1;
+      if (b.fee_multiplier !== undefined && b.fee_multiplier !== null) {
+        const fv = Number(b.fee_multiplier);
+        if (!isFinite(fv)) return err("INVALID_FEE_MULTIPLIER");
+        if (!(fv >= 0.1 && fv <= 5.0)) return err("FEE_MULTIPLIER_OUT_OF_RANGE");
+        const fBefore = feeNext; feeNext = Math.round(fv * 10000) / 10000;
+        await setSetting(env, "fee_multiplier", feeNext, adminId);
+        detail.push(`fee ${fBefore} -> ${feeNext}`);
+      }
+      await auditLog(env, tenant, klass, adminId, "admin.margin_multiplier_set", "settings.margin_multiplier",
+        `${detail.join(" ")} ${b.note || ""}`.slice(0, 400));
+      wsBroadcastAll({ type: "params", scope: "margin", margin_multiplier: next, fee_multiplier: feeNext,
+        params_version: `${next}:${feeNext}:${nowMs()}`, ts: nowMs() });
+      return json({ ok: true, before, multiplier: next, fee_multiplier: feeNext });
+    }
+  }
+
+  return null;
 }
