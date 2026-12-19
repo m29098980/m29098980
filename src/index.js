@@ -279,6 +279,15 @@ async function currentClaims(req, env) {
     try { rv = await env.KV.get("rev:" + p.jti); } catch (e) { /* KV 异常不阻断 */ }
     if (rv) throw { code: "AUTH_INVALID", status: 401 };
   }
+  // 安全加固（逆向排查 P1）：销户/停用后已签发的 access_token 立即失效，
+  // 不依赖 15 分钟自然过期。users 集合很小，回库校验开销可接受。
+  if (p.account_id) {
+    const users = await docAll(env, "users");
+    const u = findUserIn(users, p.account_id);
+    if (!u || (u.status || "active") !== "active") throw { code: "AUTH_INVALID", status: 401 };
+    // 安全加固：改密前的 token 全部失效（密码版本号不匹配即吊销）
+    if (num(u.pw_ver, 0) !== num(p.pw_ver, 0)) throw { code: "AUTH_INVALID", status: 401 };
+  }
   return p;
 }
 
@@ -338,6 +347,20 @@ export default {
       return err("INTERNAL_ERROR", String(e && e.message ? e.message : e), 500);
     }
   },
+  // 自动强平定时器（等价本机 liquidation_loop）：由 wrangler.toml [triggers].crons 驱动。
+  // 只在有负债/浮亏持仓时写账，liquidateScan 内部按权益 <=0 判定，无负债账号零写入。
+  async scheduled(event, env, ctx) {
+    try {
+      const res = await liquidateScan(env);
+      let body = null; try { body = await res.json(); } catch (e) { /* ignore */ }
+      if (body && body.closed > 0) {
+        // 强平结果留痕（审计），不阻断定时任务
+        await auditLog(env, "", "", "system", "liquidation.scheduled", "cron",
+          `closed=${body.closed}`);
+      }
+      ctx.waitUntil(Promise.resolve());
+    } catch (e) { /* 定时强平异常不影响下次触发 */ }
+  },
 };
 
 async function route(request, env, ctx) {
@@ -362,7 +385,9 @@ async function route(request, env, ctx) {
   if (p === "/api/v1/auth/register" && m === "POST") return err("REGISTRATION_VIA_AGENT_ONLY", "REGISTRATION_VIA_AGENT_ONLY", 403);
 
   // 审计日志超限清理（手动/定时维护入口；平时写入审计时节流自动触发）
-  if (p === "/__prune" && (m === "POST" || m === "GET")) {
+  // 安全加固（逆向排查 P2）：清理是写操作，仅允许 POST，避免 GET 被预取/爬虫误触发
+  if (p === "/__prune") {
+    if (m !== "POST") return err("METHOD_NOT_ALLOWED", "POST required", 405);
     const k = request.headers.get("x-seed-key") || url.searchParams.get("key") || "";
     if (k !== seedKey(env)) return err("FORBIDDEN", "bad key", 403);
     return json(await pruneAudit(env, true));
@@ -387,6 +412,32 @@ async function route(request, env, ctx) {
       counts[col] = rs ? rs.c : 0;
     }
     return json({ ok: true, counts });
+  }
+
+  // 采集端连接/行情新鲜度只读诊断（受内部密钥保护）：浏览器地址栏直接打开即可查看
+  // 用法：https://<host>/__feed?key=<SEED_KEY>
+  if (p === "/__feed" && m === "GET") {
+    const k = request.headers.get("x-seed-key") || url.searchParams.get("key") || "";
+    if (k !== seedKey(env)) return err("FORBIDDEN", "bad key", 403);
+    const now = nowMs();
+    const sessions = [];
+    for (const [fid, fs] of ACTIVE_FEEDS) {
+      sessions.push({ feed_id: fid, kid: fs.kid || "", sid: fs.sid || "",
+        authed: !!fs.authed, closed: !!fs.closed, gen: num(fs.keys?.gen, 0),
+        connected_ms: fs.connected_at ? now - num(fs.connected_at) : null });
+    }
+    let connections = 0, subscriptions = 0;
+    for (const c of WS_CLIENTS) { connections++; subscriptions += c.symbols ? c.symbols.size : 0; }
+    const demand = wsDemandSnapshot();
+    const ageMs = lastFeedTickAt ? now - lastFeedTickAt : null;
+    return json({ ok: true, ts: now,
+      feed: { active_sessions: sessions.length, sessions,
+        last_tick_age_ms: ageMs,
+        fresh: ageMs !== null && ageMs <= 30000, feed_timeout_seconds: 30 },
+      ws: { connections, subscriptions, demand: { symbols: demand.symbols, counts: demand.counts, version: demand.version } },
+      verdict: sessions.length > 0 && ageMs !== null && ageMs <= 30000
+        ? "COLLECTOR_CONNECTED_AND_FRESH"
+        : (sessions.length > 0 ? "COLLECTOR_CONNECTED_BUT_STALE" : "NO_COLLECTOR_SESSION") });
   }
 
   // 受保护只读自检：登录口令校验 + 账本重放 + 持仓，作为云端迁移的核验凭据
@@ -429,7 +480,7 @@ async function route(request, env, ctx) {
     }
     try { await env.KV.delete(rlKey); } catch (e) { /* 忽略 KV 异常 */ }
     const base = { account_id: u.account_id || u._id, tenant_id: u.tenant_id,
-      class_id: u.class_id, role: u.role, agent_code: u.agent_code || "" };
+      class_id: u.class_id, role: u.role, agent_code: u.agent_code || "", pw_ver: num(u.pw_ver, 0) };
     const now = Math.floor(Date.now() / 1000);
     const access = await jwtSign({ ...base, typ: "access", jti: uid(), iat: now, exp: now + ACCESS_TTL }, jwtSecret(env));
     const refresh = await jwtSign({ ...base, typ: "refresh", jti: uid(), iat: now, exp: now + REFRESH_TTL }, jwtSecret(env) + "-refresh");
@@ -448,7 +499,7 @@ async function route(request, env, ctx) {
     const u = users.find(x => (x.account_id || x._id) === rc.account_id);
     if (!u || u.status !== "active") return err("AUTH_INVALID", "AUTH_INVALID", 401);
     const base = { account_id: u.account_id || u._id, tenant_id: u.tenant_id,
-      class_id: u.class_id, role: u.role, agent_code: u.agent_code || "" };
+      class_id: u.class_id, role: u.role, agent_code: u.agent_code || "", pw_ver: num(u.pw_ver, 0) };
     const now = Math.floor(Date.now() / 1000);
     const access = await jwtSign({ ...base, typ: "access", jti: uid(), iat: now, exp: now + ACCESS_TTL }, jwtSecret(env));
     return json({ access_token: access, expires_in: ACCESS_TTL, account_id: base.account_id, role: base.role });
@@ -614,7 +665,7 @@ async function placeOrder(request, env, claims) {
   const quote = qmap[b.symbol];
   const decision = decide(matchInst, quote, b);
   if (!decision.ok) {
-    const rejected = { order_id: b.order_id || uid(), tenant_id: tenant, class_id: klass,
+    const rejected = { order_id: uid(), tenant_id: tenant, class_id: klass,
       account_id: account, symbol: b.symbol, side: b.side, offset: b.offset || "open",
       price_type: b.price_type || "limit", price: num(b.price), qty: Math.trunc(num(b.qty)),
       status: "rejected", reject_reason: decision.reason, idempotency_key: idem,
@@ -627,18 +678,28 @@ async function placeOrder(request, env, claims) {
   const pos = positions.find(x => x.symbol === b.symbol);
   const net = pos?.net_qty || 0, avg = pos?.avg_price || 0;
   const offset = b.offset || "open";
+  const qty = Math.trunc(num(b.qty));
+  // 安全加固（逆向排查 P0）：平仓数量不得超过当前持仓，方向也必须相反。
+  // 否则攻击者可提交 qty 远大于持仓的平仓单，制造巨额 realized_pnl 入账（凭空造资）。
+  if (offset === "close") {
+    const held = Math.abs(net);
+    if (held < 1) return json({ order: null, fill: null, reason: "CLOSE_NO_POSITION" });
+    if (qty > held) return json({ order: null, fill: null, reason: "CLOSE_EXCEEDS_POSITION", held });
+    const wantSide = net > 0 ? "sell" : "buy";
+    if (b.side !== wantSide) return json({ order: null, fill: null, reason: "CLOSE_WRONG_SIDE", wantSide });
+  }
   let todayQty = 0, releaseExact = null;
   if (offset === "close" && pos) {
-    const c = consumeLots(pos.lots, Math.trunc(num(b.qty)), nowMs());
+    const c = consumeLots(pos.lots, qty, nowMs());
     todayQty = c.today_qty; releaseExact = c.margin_release;
   }
-  const costs = computeCosts(matchInst, decision.fill_price, Math.trunc(num(b.qty)), offset,
+  const costs = computeCosts(matchInst, decision.fill_price, qty, offset,
     pos?.frozen_margin || 0, net, avg, todayQty, releaseExact);
   const available = await replayBalance(env, tenant, klass, account);
-  const realized = offset === "close" ? r2((decision.fill_price - avg) * Math.trunc(num(b.qty)) * costs.multiplier * (net > 0 ? 1 : -1)) : 0;
+  const realized = offset === "close" ? r2((decision.fill_price - avg) * qty * costs.multiplier * (net > 0 ? 1 : -1)) : 0;
   const need = offset === "open" ? costs.margin + costs.fee : costs.fee;
   if (need > available + (offset === "close" ? costs.margin_release + realized : 0)) {
-    const rejected = { order_id: b.order_id || uid(), tenant_id: tenant, class_id: klass,
+    const rejected = { order_id: uid(), tenant_id: tenant, class_id: klass,
       account_id: account, symbol: b.symbol, side: b.side, offset, price_type: b.price_type || "limit",
       price: num(b.price), qty: Math.trunc(num(b.qty)), status: "rejected",
       reject_reason: "INSUFFICIENT_FUNDS", idempotency_key: idem, created_at: nowMs() };
@@ -646,7 +707,8 @@ async function placeOrder(request, env, claims) {
     return json({ order: rejected, fill: null, reason: "INSUFFICIENT_FUNDS" });
   }
 
-  const oid = b.order_id || uid();
+  // 安全加固：订单号一律服务端生成，禁止客户端指定 order_id 覆盖既有单据
+  const oid = uid();
   const order = { order_id: oid, tenant_id: tenant, class_id: klass, account_id: account,
     symbol: b.symbol, side: b.side, offset, price_type: b.price_type || "limit",
     price: num(b.price), qty: Math.trunc(num(b.qty)), status: "filled",
@@ -815,6 +877,7 @@ function seqBe64(seq) { const b = new Uint8Array(8); new DataView(b.buffer).setB
 // 会话帧 nonce（12B）= dir(1) || seq_be64(8) || 0x00*3
 const frameNonce = (dir, seq) => cat(new Uint8Array([dir]), seqBe64(seq), new Uint8Array(3));
 // 会话帧 AAD = "collector-feed-v1" || sid(16 ascii) || dir(1) || seq_be64(8)
+// rekey 时换 sid + 换派生密钥 + seq 归零：新密钥下 nonce 不重复，新 sid 让 AAD 不同，天然防跨世代重放
 const frameAad = (sid, dir, seq) => cat(te.encode(PROTO), te.encode(sid), new Uint8Array([dir]), seqBe64(seq));
 
 async function hkdfSha256(ikm, salt, info, len = 32) {
@@ -871,6 +934,9 @@ async function feedSession(request, env) {
     ws: server, env, feedId: null, kid: null, sid: null, keys: null, kick: null,
     sendSeq: 0, recvMax: 0, recvSeen: new Set(), badCount: 0, closed: false, authed: false,
     timers: [], lastSendTs: Date.now(), pendingPing: null, pingSentAt: 0,
+    // rekey 世代：recvSessions 为可接受的历史会话密钥（sid -> {c2s,until,recvMax,recvSeen}），
+    // 切换后旧 sid 保留 10 秒宽限接收在途帧；rekeying 防止并发重入
+    recvSessions: new Map(), rekeying: false, rekeyAt: nowMs(), rekeyFrames: 0,
   };
   const rt = () => feedRuntime(st.feedId);
 
@@ -888,6 +954,7 @@ async function feedSession(request, env) {
   async function sendFrame(obj) {
     if (!st.keys || st.closed) return null;
     st.sendSeq += 1;
+    st.rekeyFrames += 1;
     const seq = st.sendSeq;
     const msg = { ...obj };
     if (msg.id === undefined) msg.id = ++rt().msgId;
@@ -976,6 +1043,7 @@ async function feedSession(request, env) {
     if (old && old !== st) { try { await old.kick(4002, "REPLACED"); } catch (e) { /* ignore */ } }
 
     st.feedId = feedId; st.kid = kid; st.sid = sid; st.authed = true;
+    st.connected_at = nowMs();
     st.keys = { c2s: kC2s, s2c: kS2c, rekey: kRekey, ephSPriv, nonceC, nonceS, gen: 0 };
     ACTIVE_FEEDS.set(feedId, st);
     clearTimeout(hsTimer);
@@ -995,6 +1063,8 @@ async function feedSession(request, env) {
         if (now2 - st.pingSentAt > 10000) closeWith(4004, "PING_TIMEOUT");
         return;
       }
+      // 轮换建议（满 2^20 帧 / 30 分钟）：只提示采集端发起 rekey.req，不直接改密钥
+      try { await maybeAdviseRekey(); } catch (e) { /* ignore */ }
       if (now2 - st.lastSendTs >= FEED_HB_SEC * 1000) {
         st.pendingPing = { id: ++rt().msgId };
         st.pingSentAt = now2;
@@ -1010,26 +1080,37 @@ async function feedSession(request, env) {
     if (st.badCount >= 3) closeWith(4003, "REPLAY_OR_GARBAGE");
   }
 
-  // 会话帧：外层 {v,sid,seq,c} → 窗口校验 → AES-256-GCM 解密 → 分发
+  // 会话帧：外层 {v,sid,seq,c} → 按 sid 选接收会话（当前或 rekey 宽限内旧会话）→ 窗口校验 → 解密 → 分发
   async function handleSessionFrame(text) {
     let outer;
     try { outer = JSON.parse(text); } catch (e) { return await badFrame("BAD_FRAME"); }
-    if (!outer || outer.v !== 1 || outer.sid !== st.sid || !Number.isInteger(outer.seq) || outer.seq < 1 || typeof outer.c !== "string")
+    if (!outer || outer.v !== 1 || typeof outer.sid !== "string" || !Number.isInteger(outer.seq) || outer.seq < 1 || typeof outer.c !== "string")
       return await badFrame("BAD_FRAME");
     const seq = outer.seq;
+    // 选择接收会话：当前 sid 用 st；rekey 待切换的新 sid 用 pendingRekey 密钥（收 rekey.ack）；
+    // 旧 sid 在 10 秒宽限内用 recvSessions（收在途帧）
+    let sess = null;
+    if (outer.sid === st.sid) sess = { c2s: st.keys.c2s, recvMax: () => st.recvMax, setMax: v => st.recvMax = v, seen: st.recvSeen };
+    else if (st.pendingRekey && outer.sid === st.pendingRekey.newSid)
+      sess = { c2s: st.pendingRekey.newKeys.c2s, recvMax: () => 0, setMax: () => {}, seen: new Set(), pending: true };
+    else {
+      const old = st.recvSessions.get(outer.sid);
+      if (old && old.until > nowMs()) sess = { c2s: old.c2s, recvMax: () => old.recvMax, setMax: v => old.recvMax = v, seen: old.seen };
+    }
+    if (!sess) return await badFrame("BAD_FRAME");
     // 接收窗口 64：窗口外旧帧 / 窗口内重复 → 丢弃并计一次坏帧；连续 3 次关闭 4003
-    if (seq <= st.recvMax - 64 || st.recvSeen.has(seq)) return await badFrame("REPLAY_OR_GARBAGE");
+    if (seq <= sess.recvMax() - 64 || sess.seen.has(seq)) return await badFrame("REPLAY_OR_GARBAGE");
     let inner;
     try {
-      const pt = await aesGcmDec(st.keys.c2s, frameNonce(DIR_C2S, seq), b64dec(outer.c), frameAad(st.sid, DIR_C2S, seq));
+      const pt = await aesGcmDec(sess.c2s, frameNonce(DIR_C2S, seq), b64dec(outer.c), frameAad(outer.sid, DIR_C2S, seq));
       inner = JSON.parse(td.decode(pt));
       if (!inner || typeof inner.t !== "string") throw new Error("bad inner");
     } catch (e) {
       return await badFrame("REPLAY_OR_GARBAGE");
     }
-    if (seq > st.recvMax) st.recvMax = seq;
-    st.recvSeen.add(seq);
-    if (st.recvSeen.size > 512) { for (const s of [...st.recvSeen]) if (s <= st.recvMax - 64) st.recvSeen.delete(s); }
+    if (seq > sess.recvMax()) sess.setMax(seq);
+    sess.seen.add(seq);
+    if (sess.seen.size > 512) { for (const s of [...sess.seen]) if (s <= sess.recvMax() - 64) sess.seen.delete(s); }
     st.badCount = 0;
     st.lastRecvTs = nowMs();
     return await dispatch(inner);
@@ -1045,7 +1126,88 @@ async function feedSession(request, env) {
       case "bar.batch": return await handleBarBatch(m);
       case "instruments.snapshot": return await handleInstruments(m);
       case "register.report": return await handleRegister(m);
+      case "rekey.req": return await handleRekeyReq(m);
+      case "rekey.ack": return await handleRekeyAck(m);
       default: return await sendFrame({ t: "error", code: "BAD_FRAME", ref: m.id });
+    }
+  }
+
+  // ---------------- 密钥轮换 rekey（协议 §5.3）----------------
+  // 兼容策略：采集端尚未实现 rekey 前，云端不主动发起（FEED_REKEY_AUTO=true 才按帧数/时长触发）；
+  // 采集端可随时发 rekey.req 主动发起。流程：
+  //   采集端 → rekey.req{eph_c2, nonce_c2}（旧密钥）
+  //   云端   → rekey{eph_s2, nonce_s2, new_sid, gen}（旧密钥加密，采集端据此派生新密钥）
+  //   采集端 → rekey.ack{}（用新密钥、新 sid、seq=1 加密，证明已切换）
+  //   云端验证新密钥解密成功 → 正式切换；旧 sid 密钥保留 10 秒宽限
+  async function deriveGeneration(shared, nonceC2, nonceS2) {
+    const kRekeyCur = st.keys.rekey;
+    const ikm = cat(kRekeyCur, shared);
+    const salt = cat(nonceC2, nonceS2);
+    const gen = (st.keys.gen || 0) + 1;
+    return {
+      gen,
+      c2s: await hkdfSha256(ikm, salt, `${PROTO}|c2s|g${gen}`, 32),
+      s2c: await hkdfSha256(ikm, salt, `${PROTO}|s2c|g${gen}`, 32),
+      rekey: await hkdfSha256(ikm, salt, `${PROTO}|rekey|g${gen}`, 32),
+    };
+  }
+  async function handleRekeyReq(m) {
+    if (st.rekeying) return await sendFrame({ t: "error", code: "REKEY_IN_PROGRESS", ref: m.id });
+    let ephC2, nonceC2;
+    try { ephC2 = b64dec(m.eph_c2); nonceC2 = b64dec(m.nonce_c2); } catch (e) { return await sendFrame({ t: "error", code: "BAD_REKEY", ref: m.id }); }
+    if (ephC2.length !== 32 || nonceC2.length !== 16) return await sendFrame({ t: "error", code: "BAD_REKEY", ref: m.id });
+    st.rekeying = true;
+    try {
+      const ephS2 = x25519.utils.randomSecretKey();
+      const shared = x25519.getSharedSecret(ephS2, ephC2);
+      const nonceS2 = randBytes(16);
+      const newKeys = await deriveGeneration(shared, nonceC2, nonceS2);
+      const newSid = toHex(randBytes(8));
+      // 暂存待切换状态：等采集端用新密钥回 rekey.ack 才正式生效
+      st.pendingRekey = { newKeys, newSid, ephS2: b64enc(x25519.getPublicKey(ephS2)), nonceS2: b64enc(nonceS2), ephC2, nonceC2, ts: nowMs() };
+      // rekey 帧用「旧」密钥加密，采集端此刻仍持有旧密钥
+      const seq = st.sendSeq + 1;
+      const msg = { t: "rekey", ref: m.id, gen: newKeys.gen, new_sid: newSid,
+        eph_s2: st.pendingRekey.ephS2, nonce_s2: st.pendingRekey.nonceS2, ts: nowMs() };
+      const ct = await aesGcmEnc(st.keys.s2c, frameNonce(DIR_S2C, seq), te.encode(JSON.stringify(msg)), frameAad(st.sid, DIR_S2C, seq));
+      safeSend(JSON.stringify({ v: 1, sid: st.sid, seq, c: b64enc(ct) }));
+      st.sendSeq = seq; st.lastSendTs = nowMs();
+      // 10 秒未完成切换则放弃（防悬挂）
+      const guard = setTimeout(() => { if (st.rekeying && st.pendingRekey) { st.rekeying = false; st.pendingRekey = null; } }, 10000);
+      st.timers.push(guard);
+    } catch (e) {
+      st.rekeying = false; st.pendingRekey = null;
+      await sendFrame({ t: "error", code: "BAD_REKEY", ref: m.id });
+    }
+  }
+  async function handleRekeyAck(m) {
+    const pr = st.pendingRekey;
+    if (!pr) return await sendFrame({ t: "error", code: "NO_REKEY", ref: m.id });
+    // 能够走到这里，说明该帧已用 pendingRekey.newKeys.c2s 成功解密（见 handleSessionFrame 的新 sid 分支），
+    // 且 AAD 绑定新 sid+seq，身份已验证。再校验 gen 一致即可切换。
+    if (num(m.gen, -1) !== pr.newKeys.gen) return await sendFrame({ t: "error", code: "BAD_REKEY", ref: m.id });
+    // 旧会话密钥进宽限环：保留 10 秒接收在途帧
+    st.recvSessions.set(st.sid, { c2s: st.keys.c2s, until: nowMs() + 10000, recvMax: st.recvMax, seen: new Set(st.recvSeen) });
+    st.keys = pr.newKeys;
+    st.sid = pr.newSid;
+    st.sendSeq = 0; st.recvMax = 0; st.recvSeen = new Set();
+    st.rekeyAt = nowMs(); st.rekeyFrames = 0;
+    st.rekeying = false; st.pendingRekey = null;
+    // 清理过期宽限会话
+    for (const [sid, s] of st.recvSessions) if (s.until <= nowMs()) st.recvSessions.delete(sid);
+    await sendFrame({ t: "rekey.done", gen: st.keys.gen, new_sid: st.sid, ref: m.id });
+  }
+  // 云端主动轮换暂不启用：采集端尚未实现 rekey 前，云端主动发 rekey 会打断现有会话。
+  // 协议 §5.3 允许「采集端发 rekey.req 主动发起」，本实现完整支持该路径。
+  // 待采集端就绪后，可在保活定时器里检测 rekeyFrames>=2^20 或会话满 30 分钟，
+  // 发送 {t:"rekey.advice"} 提示采集端发起 rekey.req（不直接改密钥，保持兼容）。
+  async function maybeAdviseRekey() {
+    if (st.rekeying || !st.authed) return;
+    const byFrames = st.rekeyFrames >= 1048576;
+    const byTime = nowMs() - st.rekeyAt >= 1800000;
+    if (byFrames || byTime) {
+      await sendFrame({ t: "rekey.advice", gen: st.keys.gen || 0, ts: nowMs() });
+      st.rekeyAt = nowMs(); st.rekeyFrames = 0; // 只提示一次，避免每 5 秒刷屏
     }
   }
 
@@ -1063,11 +1225,15 @@ async function feedSession(request, env) {
     const ticks = Array.isArray(m.ticks) ? m.ticks : [];
     if (ticks.length > FEED_TICK_MAX) return await sendFrame({ t: "error", code: "TOO_LARGE", ref: m.id });
     const r = rt(), now = nowMs();
+    // 安全加固（逆向排查 P2）：tick 合约必须在 instruments 白名单内，
+    // 否则伪造合约可污染行情快照并影响下单/强平估值
+    const white = new Set((await docAll(env, "instruments")).map(i => i.symbol));
     let accepted = 0; const rejected = []; const upserts = [];
     for (const t of ticks) {
       const sym = t && typeof t.symbol === "string" ? t.symbol : "";
       const tseq = t && Number.isFinite(Number(t.seq)) ? Number(t.seq) : NaN;
       if (!sym || sym.length > 40 || !Number.isFinite(tseq)) { rejected.push({ symbol: sym, seq: t && t.seq, reason: "INVALID_SYMBOL" }); continue; }
+      if (!white.has(sym)) { rejected.push({ symbol: sym, seq: tseq, reason: "INVALID_SYMBOL_NOT_WHITELISTED" }); continue; }
       if (!(num(t.last) > 0)) { rejected.push({ symbol: sym, seq: tseq, reason: "INVALID_PRICE" }); continue; }
       let seen = r.seen.get(sym); if (!seen) { seen = new Set(); r.seen.set(sym, seen); }
       // 幂等：同 (symbol, seq) 已入库 → 计入 accepted 但不重复写（重连重发安全）
@@ -1125,8 +1291,9 @@ async function feedSession(request, env) {
       keep.add(i.symbol);
     }
     let removed = 0;
-    // replace=true：安全阈值 ≥50 条才清理旧合约（避免采集端异常空列表误删）
-    if (m.replace === true && list.length >= 50) {
+    // 安全加固（逆向排查 P1）：replace 阈值必须按「有效合约数」判定，
+    // 否则攻击者/异常采集端可用 60 条无效项凑数绕过 list.length 阈值，清空全部合约
+    if (m.replace === true && keep.size >= 50) {
       for (const i of existing) {
         if (!keep.has(i.symbol)) {
           stmts.push(env.DB.prepare("DELETE FROM docs WHERE collection=? AND id=?").bind("instruments", String(i._id)));
@@ -1357,6 +1524,13 @@ async function wsEndpoint(request, env) {
       let rv = null; try { rv = await env.KV.get("rev:" + p.jti); } catch (e) { /* ignore */ }
       if (rv) return failAuth("AUTH_INVALID");
     }
+    // 安全加固：销户/停用/改密前的 token 在 WS 握手同样拒绝
+    if (p.account_id) {
+      const users = await docAll(env, "users");
+      const u = findUserIn(users, p.account_id);
+      if (!u || (u.status || "active") !== "active") return failAuth("AUTH_INVALID");
+      if (num(u.pw_ver, 0) !== num(p.pw_ver, 0)) return failAuth("AUTH_INVALID");
+    }
     conn.claims = p; conn.authed = true;
     WS_CLIENTS.add(conn);
     wsAddToMap(WS_BY_CLASS, String(p.class_id || ""), conn);
@@ -1409,11 +1583,15 @@ async function wsEndpoint(request, env) {
     if (type === "auth.refresh") {
       const rc = await jwtVerify(String(msg.refresh_token || ""), jwtSecret(env) + "-refresh");
       if (!rc || rc.typ !== "refresh") { wsSend(conn, { type: "error", code: "AUTH_INVALID" }); return; }
+      // 安全加固（逆向排查 P2）：refresh_token 必须属于当前已认证连接，禁止跨身份换 token
+      if (conn.claims && String(rc.account_id) !== String(conn.claims.account_id)) {
+        wsSend(conn, { type: "error", code: "AUTH_INVALID" }); return;
+      }
       const users = await docAll(env, "users");
       const u = users.find(x => (x.account_id || x._id) === rc.account_id);
       if (!u || u.status !== "active") { wsSend(conn, { type: "error", code: "AUTH_INVALID" }); return; }
       const base = { account_id: u.account_id || u._id, tenant_id: u.tenant_id, class_id: u.class_id,
-        role: u.role, agent_code: u.agent_code || "" };
+        role: u.role, agent_code: u.agent_code || "", pw_ver: num(u.pw_ver, 0) };
       const now = Math.floor(Date.now() / 1000);
       const access = await jwtSign({ ...base, typ: "access", jti: uid(), iat: now, exp: now + ACCESS_TTL }, jwtSecret(env));
       wsSend(conn, { type: "auth.ok", expires_in: ACCESS_TTL, kid: "v1", rotated_access_token: access });
@@ -1459,6 +1637,18 @@ async function wsEndpoint(request, env) {
 // =====================================================================
 const httpErr = (code, status = 400) => { throw { code, message: code, status }; };
 const userAcc = (u) => String(u.account_id || u._id || "");
+// 安全加固（逆向排查 P1）：D1 无跨请求事务，用 isolate 内互斥锁串行化同一账户/代理的资金操作，
+// 防止并发 charge 都读到同一池余额后超额充值（TOCTOU）。跨 isolate 场景需后续迁 Durable Object。
+const _txLocks = new Map();
+function withTxLock(key, fn) {
+  const prev = _txLocks.get(key) || Promise.resolve();
+  let release; const cur = new Promise((r) => { release = r; });
+  _txLocks.set(key, cur);
+  return prev.then(async () => {
+    try { return await fn(); }
+    finally { if (_txLocks.get(key) === cur) _txLocks.delete(key); release(); }
+  });
+}
 const _ROLE_CN = { admin: "超级管理员", teacher: "超级管理员", agent: "代理", student: "客户" };
 
 function findUserIn(users, accountId) {
@@ -1475,8 +1665,10 @@ function listAgentCustomersFrom(users, agentId, t, c) {
     .map(u => ({ account_id: userAcc(u), username: u.username || "", created_at: num(u.created_at, 0),
       agent_code: u.agent_code || "", status: u.status || "active" }));
 }
-function isCustomerOf(users, agentId, accountId) {
-  return users.some(u => userAcc(u) === String(accountId) && u.agent_id === agentId);
+function isCustomerOf(users, agentId, accountId, t, c) {
+  // 安全加固（逆向排查 P1）：客户归属校验必须同时绑定 tenant/class，防止跨租户越权
+  return users.some(u => userAcc(u) === String(accountId) && u.agent_id === agentId
+    && (t === undefined || u.tenant_id === t) && (c === undefined || u.class_id === c));
 }
 function listAgentsFrom(users, t, c) {
   return users.filter(u => u.tenant_id === t && u.class_id === c && u.role === "agent")
@@ -1713,6 +1905,7 @@ async function handleExtRoutes(request, env, p, m, url, claims) {
     if (await verifyPassword(u.password_hash || "", newPwd)) return err("SAME_AS_OLD_PASSWORD");
     u.password_hash = bcrypt.hashSync(newPwd, 10);
     u.password_changed_at = nowMs();
+    u.pw_ver = num(u.pw_ver, 0) + 1;
     await docPut(env, "users", String(u._id || u.account_id), u);
     await auditLog(env, tenant, klass, account, "password.changed", username);
     return json({ ok: true, message: "密码已修改，下次登录请使用新密码" });
@@ -1786,7 +1979,7 @@ async function handleExtRoutes(request, env, p, m, url, claims) {
       const aid = url.searchParams.get("account_id") || "";
       const limit = Math.min(Math.max(Math.trunc(num(url.searchParams.get("limit"), 50)), 1), 500);
       const users = await docAll(env, "users");
-      if (!aid || !isCustomerOf(users, agentId, aid)) {
+      if (!aid || !isCustomerOf(users, agentId, aid, tenant, klass)) {
         await auditLog(env, tenant, klass, agentId, "agent.denied", aid, "not owned");
         return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
       }
@@ -1830,11 +2023,12 @@ async function handleExtRoutes(request, env, p, m, url, claims) {
     }
 
     if (p === "/api/v1/agent/charge" && m === "POST") {
+      return await withTxLock("agent-fund:" + agentId, async () => {
       const b = await request.json().catch(() => ({}));
       const amount = r2(num(b.amount));
       if (!(amount > 0)) return err("AMOUNT_MUST_BE_POSITIVE");
       const ctx = await loadDataCtx(env);
-      if (!isCustomerOf(ctx.users, agentId, b.account_id)) {
+      if (!isCustomerOf(ctx.users, agentId, b.account_id, tenant, klass)) {
         await auditLog(env, tenant, klass, agentId, "agent.charge_denied", b.account_id, "not owned");
         return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
       }
@@ -1855,14 +2049,16 @@ async function handleExtRoutes(request, env, p, m, url, claims) {
       const after = agentPoolStateFrom(await loadDataCtx(env), tenant, klass, agentId);
       return json({ ok: true, account_id: b.account_id, amount, total_quota: after.total_quota,
         pool_balance: after.pool_balance, quota_total: after.quota_total, customer_balance_after: ev.balance_after });
+      });
     }
 
     if (p === "/api/v1/agent/recall" && m === "POST") {
+      return await withTxLock("agent-fund:" + agentId, async () => {
       const b = await request.json().catch(() => ({}));
       const amount = r2(num(b.amount));
       if (!(amount > 0)) return err("AMOUNT_MUST_BE_POSITIVE");
       const ctx = await loadDataCtx(env);
-      if (!isCustomerOf(ctx.users, agentId, b.account_id)) {
+      if (!isCustomerOf(ctx.users, agentId, b.account_id, tenant, klass)) {
         await auditLog(env, tenant, klass, agentId, "agent.recall_denied", b.account_id, "not owned");
         return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
       }
@@ -1880,13 +2076,14 @@ async function handleExtRoutes(request, env, p, m, url, claims) {
       const after = agentPoolStateFrom(afterCtx, tenant, klass, agentId);
       return json({ ok: true, account_id: b.account_id, amount, total_quota: after.total_quota,
         pool_balance: after.pool_balance, customer_balance_after: replayBalanceFrom(afterCtx.ledgers, tenant, klass, b.account_id) });
+      });
     }
 
     if (p === "/api/v1/agent/customer-ledger" && m === "GET") {
       const aid = url.searchParams.get("account_id") || "";
       const limit = Math.min(Math.max(Math.trunc(num(url.searchParams.get("limit"), 20)), 1), 500);
       const users = await docAll(env, "users");
-      if (!isCustomerOf(users, agentId, aid)) return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
+      if (!isCustomerOf(users, agentId, aid, tenant, klass)) return err("NOT_YOUR_CUSTOMER", "NOT_YOUR_CUSTOMER", 403);
       const ledgers = await docAll(env, "ledger_events");
       const items = ledgers.filter(e => e.tenant_id === tenant && e.class_id === klass && e.account_id === aid)
         .sort((a, b) => num(b.ts) - num(a.ts)).slice(0, limit)
@@ -1962,6 +2159,11 @@ async function handleExtRoutes(request, env, p, m, url, claims) {
       const targetId = decodeURIComponent(actM[1]), action = actM[2];
       if (action === "status") {
         if (targetId === adminId) return err("CANNOT_DISABLE_SELF");
+        // 安全加固（逆向排查 P1）：禁止停用其他管理员/超管，防止管理员互相禁用、权限提升
+        const targetUsers = await docAll(env, "users");
+        const targetUser = findUserIn(targetUsers, targetId);
+        if (targetUser && (targetUser.role === "admin" || targetUser.role === "teacher"))
+          return err("CANNOT_DISABLE_ADMIN", "CANNOT_DISABLE_ADMIN", 400);
         const b = await request.json().catch(() => ({}));
         const ok = await setUserStatus(env, targetId, b.status);
         if (!ok) return err("USER_NOT_FOUND", "USER_NOT_FOUND", 404);
@@ -2125,21 +2327,25 @@ async function handleExtRoutes(request, env, p, m, url, claims) {
       const val = Number(b.multiplier);
       if (!isFinite(val)) return err("INVALID_MULTIPLIER");
       if (!(val >= 0.1 && val <= 5.0)) return err("MARGIN_MULTIPLIER_OUT_OF_RANGE");
-      const settings = await docAll(env, "settings");
-      const smap = {}; for (const s of settings) smap[s._id] = s.value;
-      const before = num(smap.margin_multiplier, 1) || 1;
-      const next = Math.round(val * 10000) / 10000;
-      await setSetting(env, "margin_multiplier", next, adminId);
-      const detail = [`margin ${before} -> ${next}`];
-      let feeNext = num(smap.fee_multiplier, 1) || 1;
+      // 安全加固（逆向排查 P1）：先校验全部参数，再一次性写入，避免 fee 校验失败时 margin 已部分落库
+      let feeNext = null;
       if (b.fee_multiplier !== undefined && b.fee_multiplier !== null) {
         const fv = Number(b.fee_multiplier);
         if (!isFinite(fv)) return err("INVALID_FEE_MULTIPLIER");
         if (!(fv >= 0.1 && fv <= 5.0)) return err("FEE_MULTIPLIER_OUT_OF_RANGE");
-        const fBefore = feeNext; feeNext = Math.round(fv * 10000) / 10000;
+        feeNext = Math.round(fv * 10000) / 10000;
+      }
+      const settings = await docAll(env, "settings");
+      const smap = {}; for (const s of settings) smap[s._id] = s.value;
+      const before = num(smap.margin_multiplier, 1) || 1;
+      const next = Math.round(val * 10000) / 10000;
+      const fBefore = num(smap.fee_multiplier, 1) || 1;
+      const detail = [`margin ${before} -> ${next}`];
+      await setSetting(env, "margin_multiplier", next, adminId);
+      if (feeNext !== null) {
         await setSetting(env, "fee_multiplier", feeNext, adminId);
         detail.push(`fee ${fBefore} -> ${feeNext}`);
-      }
+      } else feeNext = fBefore;
       await auditLog(env, tenant, klass, adminId, "admin.margin_multiplier_set", "settings.margin_multiplier",
         `${detail.join(" ")} ${b.note || ""}`.slice(0, 400));
       wsBroadcastAll({ type: "params", scope: "margin", margin_multiplier: next, fee_multiplier: feeNext,
