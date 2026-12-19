@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "dependencies": {
+    "@noble/curves": "^2.5.1",
     "bcryptjs": "^2.4.3"
   },
   "scripts": {
